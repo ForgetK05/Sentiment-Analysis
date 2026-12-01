@@ -17,6 +17,11 @@ from src.ingestion.tiktok_collector import (
     load_comments_dataframe,
 )
 from src.models.gemma_auditor import GemmaAuditItem, GemmaAuditor, build_model_comparison
+from src.models.llm_client import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+)
 from src.models.media_context import IMAGE_EXTS, VIDEO_EXTS, MediaAnalysisResult, MediaAnalyzer
 from src.models.sentiment_engine import (
     DEFAULT_EN_EMOTION_MODEL,
@@ -561,11 +566,28 @@ class SentimentPipeline:
         text_preprocessor: TextPreprocessor | None = None,
         comment_analyzer: CommentAnalyzer | None = None,
         ai_auditor: GemmaAuditor | None = None,
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+        ollama_model: str | None = None,
+        gemini_model: str | None = None,
+        gemini_api_key: str | None = None,
+        env_path: str | Path | None = None,
     ) -> None:
-        self.media_analyzer = media_analyzer or MediaAnalyzer()
+        self.media_analyzer = media_analyzer or MediaAnalyzer(
+            ollama_url=ollama_url,
+            model_name=ollama_model,
+            gemini_model=gemini_model,
+            gemini_api_key=gemini_api_key,
+            env_path=env_path,
+        )
         self.text_preprocessor = text_preprocessor or TextPreprocessor()
         self.comment_analyzer = comment_analyzer or CommentAnalyzer()
-        self.ai_auditor = ai_auditor or GemmaAuditor()
+        self.ai_auditor = ai_auditor or GemmaAuditor(
+            ollama_url=ollama_url,
+            model_name=ollama_model,
+            gemini_model=gemini_model,
+            gemini_api_key=gemini_api_key,
+            env_path=env_path,
+        )
 
     @staticmethod
     def _build_noise_summary(preprocessed: Sequence[PreprocessedComment]) -> dict[str, Any]:
@@ -934,6 +956,8 @@ class SentimentPipeline:
             else (resolved_data_dir / MEDIA_CONTEXT_FILENAME if resolved_data_dir is not None else None)
         )
 
+        media_ai_label = getattr(self.media_analyzer, "display_name", "AI Media")
+
         # GIAI ĐOẠN 1 (CHUẨN BỊ NGỮ CẢNH MEDIA -> LƯU / NẠP TỪ data/<post_id>/media_context.json)
         t_stage1 = time.perf_counter()
         media_result: MediaAnalysisResult | None = None
@@ -944,21 +968,28 @@ class SentimentPipeline:
             if media_context_path is not None and media_context_path.is_file() and not force_reanalyze_media:
                 print(
                     f"[Chuẩn bị dữ liệu] Đã nạp nội dung video/ảnh có sẵn từ {media_context_path} "
-                    "(bỏ qua chạy lại Gemma 4)."
+                    "(bỏ qua chạy lại AI Media)."
                 )
                 media_result = MediaAnalysisResult.load_json(media_context_path)
                 stage1_status = "cached"
                 stage1_summary = "Nạp ngữ cảnh có sẵn từ media_context.json"
             elif effective_media is not None:
-                print("[Giai đoạn 1] Gemma 4 E2B đang phân tích ngữ cảnh video/ảnh...")
+                ok_m, reason_m = self.media_analyzer.check_ready()
+                if not ok_m:
+                    raise ConnectionError(reason_m)
+                if getattr(getattr(self.media_analyzer, "llm_client", None), "fallback_used", False):
+                    print(f"[Giai đoạn 1 — Auto AI] {reason_m}")
+                media_ai_label = getattr(self.media_analyzer, "display_name", media_ai_label)
+                print(f"[Giai đoạn 1] {media_ai_label} đang phân tích ngữ cảnh video/ảnh...")
                 media_result = self.media_analyzer.analyze(
                     media_input=effective_media,
                     caption=effective_caption,
                     enable_audio=enable_audio,
                 )
+                media_ai_label = getattr(self.media_analyzer, "display_name", media_ai_label)
                 ran_stage1_inference = True
                 stage1_status = "completed"
-                stage1_summary = "Gemma 4 E2B + Whisper trích xuất ngữ cảnh mới"
+                stage1_summary = f"{media_ai_label} + Whisper trích xuất ngữ cảnh mới"
                 if media_context_path is not None:
                     saved_ctx = media_result.save_json(media_context_path)
                     print(f"[Chuẩn bị dữ liệu] Đã lưu ngữ cảnh video/ảnh vào {saved_ctx}")
@@ -985,7 +1016,7 @@ class SentimentPipeline:
         pipeline_stages.append(
             {
                 "id": "GĐ 1",
-                "title": "Ngữ cảnh Media (Gemma 4 + Whisper)",
+                "title": f"Ngữ cảnh Media ({media_ai_label} + Whisper)",
                 "status": stage1_status,
                 "duration_sec": stage1_dur,
                 "summary": stage1_summary,
@@ -1122,9 +1153,17 @@ class SentimentPipeline:
         if scope_norm not in {"all", "uncertain"}:
             scope_norm = "all"
 
+        active_audit_provider = getattr(self.ai_auditor, "active_provider", "local")
+        audit_ai_label = getattr(self.ai_auditor, "display_name", "Gemma 4 E2B")
+        audit_fallback = bool(getattr(getattr(self.ai_auditor, "llm_client", None), "fallback_used", False))
         ai_audit_status: dict[str, Any] = {
             "requested": bool(run_ai_audit),
             "scope": scope_norm,
+            "active_provider": active_audit_provider,
+            "fallback_used": audit_fallback,
+            "model": getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL),
+            "display_name": audit_ai_label,
+            "ready": None,
             "ollama_ready": None,
             "audited_count": 0,
             "total_comments": len(analyzed),
@@ -1133,15 +1172,25 @@ class SentimentPipeline:
         t_stage4 = time.perf_counter()
         stage4_status = "skipped"
         if analyzed and run_ai_audit:
-            ok, reason = self.ai_auditor.check_ollama_ready()
-            ai_audit_status["ollama_ready"] = ok
+            ok, reason = self.ai_auditor.check_ready()
+            active_audit_provider = getattr(self.ai_auditor, "active_provider", active_audit_provider)
+            audit_ai_label = getattr(self.ai_auditor, "display_name", audit_ai_label)
+            audit_fallback = bool(getattr(getattr(self.ai_auditor, "llm_client", None), "fallback_used", False))
+            ai_audit_status["active_provider"] = active_audit_provider
+            ai_audit_status["fallback_used"] = audit_fallback
+            ai_audit_status["model"] = getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL)
+            ai_audit_status["display_name"] = audit_ai_label
+            ai_audit_status["ready"] = ok
+            ai_audit_status["ollama_ready"] = ok if active_audit_provider == "local" else None
             if not ok:
                 print(f"[Cảnh báo Giai đoạn 4] {reason}")
                 ai_audit_status["message"] = reason
                 stage4_status = "failed"
             else:
+                if audit_fallback:
+                    print(f"[Giai đoạn 4 — Auto AI] {reason}")
                 print(
-                    f"[Giai đoạn 4] Gemma 4 E2B đang thẩm định thực tế bình luận theo ngữ cảnh "
+                    f"[Giai đoạn 4] {audit_ai_label} đang thẩm định thực tế bình luận theo ngữ cảnh "
                     f"(phạm vi: {scope_norm})..."
                 )
                 t_aud = time.perf_counter()
@@ -1153,6 +1202,13 @@ class SentimentPipeline:
                     show_progress=show_progress,
                 )
                 timings["gemma_audit_sec"] = round(time.perf_counter() - t_aud, 3)
+                active_audit_provider = getattr(self.ai_auditor, "active_provider", active_audit_provider)
+                audit_ai_label = getattr(self.ai_auditor, "display_name", audit_ai_label)
+                audit_fallback = bool(getattr(getattr(self.ai_auditor, "llm_client", None), "fallback_used", False))
+                ai_audit_status["active_provider"] = active_audit_provider
+                ai_audit_status["fallback_used"] = audit_fallback
+                ai_audit_status["model"] = getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL)
+                ai_audit_status["display_name"] = audit_ai_label
                 audited_cnt = sum(1 for g in audits if g.gemma_audited)
                 ai_audit_status["audited_count"] = audited_cnt
                 ai_audit_status["message"] = (
@@ -1172,6 +1228,7 @@ class SentimentPipeline:
             audits=audits,
             timings=timings,
             full_models=effective_full_models,
+            ai_auditor_label=audit_ai_label,
         )
 
         if analyzed and run_ai_audit and any(g.gemma_audited for g in audits):
@@ -1186,21 +1243,36 @@ class SentimentPipeline:
         pipeline_stages.append(
             {
                 "id": "GĐ 4",
-                "title": "AI Thẩm định (Gemma 4 E2B)",
+                "title": f"AI Thẩm định ({audit_ai_label})",
                 "status": stage4_status,
                 "duration_sec": stage4_dur if stage4_status != "skipped" else 0.0,
                 "summary": ai_audit_status["message"],
                 "metrics": {
+                    "nguồn": active_audit_provider,
                     "phạm vi": scope_norm,
                     "đã chấm": ai_audit_status["audited_count"],
                 },
             }
         )
 
+        media_active_provider = getattr(self.media_analyzer, "active_provider", "local")
+        media_fallback = bool(getattr(getattr(self.media_analyzer, "llm_client", None), "fallback_used", False))
+        ai_config: dict[str, Any] = {
+            "active_provider": active_audit_provider,
+            "fallback_used": bool(media_fallback or audit_fallback),
+            "media_active_provider": media_active_provider,
+            "media_model": getattr(self.media_analyzer, "model_name", DEFAULT_OLLAMA_MODEL),
+            "media_display_name": media_ai_label,
+            "audit_active_provider": active_audit_provider,
+            "audit_model": getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL),
+            "audit_display_name": audit_ai_label,
+        }
+
         total_duration_sec = round(time.perf_counter() - t_pipeline_start, 3)
         report: dict[str, Any] = {
             "run_name": run_name,
             "total_duration_sec": total_duration_sec,
+            "ai_config": ai_config,
             "pipeline_stages": pipeline_stages,
             "tiktok_metadata": tiktok_bundle.to_dict() if tiktok_bundle else None,
             "media_analysis": media_result.to_dict() if media_result else None,
@@ -1322,8 +1394,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Huấn luyện lại cụm mô hình Classical ML v3 (VI & EN) trước khi chạy.",
     )
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
-    parser.add_argument("--ollama-url", default="http://localhost:11434")
-    parser.add_argument("--ollama-model", default="gemma4-e2b-opt")
+    parser.add_argument(
+        "--gemini-model",
+        default=None,
+        help=f"Tên model Google Gemini dự phòng khi Local Ollama không chạy (mặc định đọc GEMINI_MODEL từ .env hoặc {DEFAULT_GEMINI_MODEL}).",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Đường dẫn tới tệp .env chứa GEMINI_API_KEY (mặc định tự tìm .env ở thư mục dự án).",
+    )
+    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
+    parser.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL)
     parser.add_argument("--visobert-model", default=DEFAULT_VISOBERT_MODEL)
     parser.add_argument("--phobert-model", default=DEFAULT_PHOBERT_SENTIMENT_MODEL)
     parser.add_argument("--emotion-model", default=DEFAULT_PHOBERT_EMOTION_MODEL)
@@ -1345,6 +1427,8 @@ def main() -> None:
         ollama_url=args.ollama_url,
         model_name=args.ollama_model,
         whisper_model=args.whisper_model,
+        gemini_model=args.gemini_model,
+        env_path=args.env_file,
     )
     comment_analyzer = CommentAnalyzer(
         visobert_model=args.visobert_model,
@@ -1362,6 +1446,8 @@ def main() -> None:
     auditor = GemmaAuditor(
         ollama_url=args.ollama_url,
         model_name=args.ollama_model,
+        gemini_model=args.gemini_model,
+        env_path=args.env_file,
     )
     pipeline = SentimentPipeline(
         media_analyzer=analyzer,
@@ -1473,9 +1559,10 @@ def main() -> None:
         ]
         print(df_comp[cols].to_string(index=False))
 
+    audit_display_name = (report.get("ai_audit_status") or {}).get("display_name") or "AI Audit"
     if report.get("ai_audit_verdict"):
         v = report["ai_audit_verdict"]
-        print("\n=== THẨM ĐỊNH ĐẦU RA (GEMMA 4 E2B) ===")
+        print(f"\n=== THẨM ĐỊNH ĐẦU RA ({audit_display_name.upper()}) ===")
         print(f"- Đánh giá chung : {v.get('accuracy_verdict')} | Tốt nhất: {v.get('best_model')}")
         print(
             f"- Tỷ lệ mỉa mai  : {v.get('sarcasm_rate_pct')}% "
@@ -1484,7 +1571,7 @@ def main() -> None:
         print(f"- Nhận xét       : {v.get('summary_vi')}")
     elif (report.get("ai_audit_status") or {}).get("requested"):
         st = report["ai_audit_status"]
-        print("\n=== THẨM ĐỊNH ĐẦU RA (GEMMA 4 E2B) ===")
+        print(f"\n=== THẨM ĐỊNH ĐẦU RA ({audit_display_name.upper()}) ===")
         print(f"- Trạng thái     : Không thực hiện được ({st.get('message')})")
 
     if report.get("exported_files"):

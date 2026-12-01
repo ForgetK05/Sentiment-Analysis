@@ -264,6 +264,13 @@ def generate_html_report(
     comp = report.get("model_comparison") or {}
     stages = list(report.get("pipeline_stages") or [])
     verdict = report.get("ai_audit_verdict") or {}
+    ai_audit_status = report.get("ai_audit_status") or {}
+    ai_config = report.get("ai_config") or {}
+    ai_label = str(
+        ai_audit_status.get("display_name")
+        or ai_config.get("audit_display_name")
+        or "Gemma 4 E2B"
+    ).strip()
     keywords = report.get("keywords_tfidf") or {}
 
     pol_counts = summary.get("polarity_counts") or {}
@@ -347,7 +354,7 @@ def generate_html_report(
             else ""
         )
         gemma_pill = (
-            f'<span class="pill">Khớp Gemma: <strong>{c["agreement_gemma"]}%</strong></span>'
+            f'<span class="pill">Khớp AI: <strong>{c["agreement_gemma"]}%</strong></span>'
             if c["agreement_gemma"] is not None
             else ""
         )
@@ -519,7 +526,7 @@ def generate_html_report(
     if verdict and verdict.get("audited_count", 0):
         verdict_html = f"""
         <div class="callout">
-          <strong>Kết luận Gemma 4 E2B:</strong> {_esc(verdict.get('accuracy_verdict', ''))} |
+          <strong>Kết luận {_esc(ai_label)}:</strong> {_esc(verdict.get('accuracy_verdict', ''))} |
           Tốt nhất: <strong>{_esc(verdict.get('best_model', '—'))}</strong> |
           Mỉa mai: <strong>{verdict.get('sarcasm_rate_pct', 0)}%</strong> ({verdict.get('sarcasm_detected_count', 0)}/{verdict.get('audited_count', 0)})
           <div style="margin-top:6px">{_esc(verdict.get('summary_vi', ''))}</div>
@@ -702,7 +709,7 @@ def generate_html_report(
               <tr>
                 <th>Mô hình</th><th>Nhóm phương pháp</th><th>Số mẫu</th>
                 <th>Tích cực (POS)</th><th>Trung tính (NEU)</th><th>Tiêu cực (NEG)</th>
-                {'<th>Khớp Gemma</th><th>Macro-F1</th><th>Kappa</th>' if has_gemma_col else ''}
+                {'<th>Khớp AI</th><th>Macro-F1</th><th>Kappa</th>' if has_gemma_col else ''}
                 <th>Thời gian</th>
               </tr>
             </thead>
@@ -780,6 +787,7 @@ def generate_html_report(
   <script id="xray-data" type="application/json">{xray_json}</script>
   <script>
     (function () {{
+      const aiLabel = {_safe_json_for_script(ai_label)};
       const rawData = JSON.parse(document.getElementById('xray-data').textContent || '[]');
       const PAGE_SIZE = 25;
       let currentFilter = 'all';
@@ -818,7 +826,7 @@ def generate_html_report(
         ).join('');
         const terms = item.matched_video_terms.length ? item.matched_video_terms.join(', ') : '—';
         const gemmaBlock = item.gemma_audited
-          ? `<div style="margin-top:8px"><strong>Gemma 4 E2B Audit:</strong> <span class="lbl-${{esc(item.gemma_polarity)}}">${{esc(item.gemma_polarity)}}</span> (${{esc(item.gemma_emotion_vi)}}) — ${{esc(item.gemma_reason)}}</div>`
+          ? `<div style="margin-top:8px"><strong>${{esc(aiLabel)}} Audit:</strong> <span class="lbl-${{esc(item.gemma_polarity)}}">${{esc(item.gemma_polarity)}}</span> (${{esc(item.gemma_emotion_vi)}}) — ${{esc(item.gemma_reason)}}</div>`
           : '';
         return `
           <tr class="xray-drawer"><td colspan="7">

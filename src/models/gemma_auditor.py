@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
-import requests
 from sklearn.metrics import cohen_kappa_score, f1_score
 from tqdm import tqdm
 
@@ -17,6 +17,10 @@ from src.models.classical_ml import (
     EMOTION_MODEL_META,
     EMOTION_VI_MAP,
     POLARITY_MODEL_META,
+)
+from src.models.llm_client import (
+    DEFAULT_OLLAMA_URL,
+    LLMClient,
 )
 from src.models.media_context import MediaAnalysisResult
 from src.models.sentiment_engine import AnalyzedComment
@@ -180,84 +184,73 @@ def _normalize_gemma_polarity(pol: str, is_sarcasm: bool) -> str:
 
 
 class GemmaAuditor:
-    """Giai đoạn 4 (AI Đầu ra): Gemma 4 E2B thẩm định thực tế & so sánh các mô hình ML/DL."""
+    """Giai đoạn 4 (AI Đầu ra): Tự động dùng Gemma 4 (Local) hoặc Gemini API thẩm định thực tế & so sánh mô hình."""
 
     def __init__(
         self,
-        ollama_url: str = "http://localhost:11434",
-        model_name: str = "gemma4-e2b-opt",
-        batch_size: int = 8,
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+        model_name: str | None = None,
+        batch_size: int | None = None,
         temperature: float = 0.1,
         timeout: int = 180,
+        gemini_model: str | None = None,
+        gemini_api_key: str | None = None,
+        env_path: str | Path | None = None,
     ) -> None:
-        self.ollama_url = ollama_url.rstrip("/")
-        self.model_name = model_name
-        self.batch_size = max(1, int(batch_size))
+        self.llm_client = LLMClient(
+            ollama_url=ollama_url,
+            model_name=model_name,
+            gemini_model=gemini_model,
+            gemini_api_key=gemini_api_key,
+            temperature=temperature,
+            repeat_penalty=1.05,
+            timeout=timeout,
+            env_path=env_path,
+        )
+        self.ollama_url = self.llm_client.ollama_url
+        self._explicit_batch_size = max(1, int(batch_size)) if batch_size is not None else None
         self.temperature = float(temperature)
         self.timeout = timeout
 
+    @property
+    def active_provider(self) -> str:
+        return self.llm_client.active_provider
+
+    @property
+    def model_name(self) -> str:
+        return self.llm_client.model_name
+
+    @property
+    def display_name(self) -> str:
+        return self.llm_client.display_name
+
+    @property
+    def batch_size(self) -> int:
+        if self._explicit_batch_size is not None:
+            return self._explicit_batch_size
+        return 20 if self.llm_client.active_provider == "google" else 8
+
+    def check_ready(self, timeout: float = 6.0) -> tuple[bool, str]:
+        """Kiểm tra nhanh kết nối tới backend AI Giai đoạn 4 (Local Ollama hoặc Google Gemini API)."""
+        return self.llm_client.check_ready(timeout=timeout)
+
     def check_ollama_ready(self, timeout: float = 4.0) -> tuple[bool, str]:
-        """Kiểm tra nhanh kết nối tới Ollama và sự tồn tại của model Giai đoạn 4."""
-        try:
-            resp = requests.get(f"{self.ollama_url}/api/tags", timeout=timeout)
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:
-            return (
-                False,
-                f"Không kết nối được Ollama tại {self.ollama_url} ({exc}). "
-                "Hãy khởi động Ollama trước khi bật Giai đoạn 4.",
-            )
-
-        models_raw = payload.get("models") if isinstance(payload, dict) else []
-        available = [
-            str(m.get("name", "")).strip()
-            for m in (models_raw or [])
-            if isinstance(m, dict) and str(m.get("name", "")).strip()
-        ]
-        target = self.model_name.strip()
-        if ":" in target:
-            matched = target in available
-        else:
-            matched = target in available or any(m.split(":", 1)[0] == target for m in available)
-
-        if not matched:
-            avail_text = ", ".join(available) if available else "(trống)"
-            return (
-                False,
-                f"Ollama đang chạy tại {self.ollama_url} nhưng chưa có model '{self.model_name}'. "
-                f"Các model hiện có: {avail_text}.",
-            )
-        return (True, "OK")
+        """Kiểm tra nhanh kết nối tới backend AI Giai đoạn 4 (giữ tên cũ để tương thích ngược)."""
+        return self.check_ready(timeout=timeout)
 
     def _call_ollama_json(
         self,
         messages: list[dict[str, str]],
         schema: dict[str, Any],
     ) -> dict[str, Any]:
-        payload = {
-            "model": self.model_name,
-            "stream": False,
-            "think": False,
-            "format": schema,
-            "options": {
-                "temperature": self.temperature,
-                "top_p": 0.9,
-                "num_ctx": 16384,
-                "repeat_penalty": 1.05,
-            },
-            "messages": messages,
-        }
-        resp = requests.post(
-            f"{self.ollama_url}/api/chat",
-            json=payload,
-            timeout=self.timeout,
+        raw_content = self.llm_client.chat_json_text(
+            messages=messages,
+            schema=schema,
+            think=False,
         )
-        resp.raise_for_status()
-        raw_content = resp.json().get("message", {}).get("content", "")
         parsed = _extract_json_dict(raw_content)
         if parsed is None:
-            raise ValueError(f"Gemma 4 trả về JSON không hợp lệ: {raw_content[:200]}")
+            raise ValueError(f"{self.display_name} trả về JSON không hợp lệ: {raw_content[:200]}")
         return parsed
 
     def _audit_chunk(
@@ -306,7 +299,7 @@ class GemmaAuditor:
                 parsed_map.update(self._audit_chunk(chunk_pairs[:mid], context_block))
                 parsed_map.update(self._audit_chunk(chunk_pairs[mid:], context_block))
                 return parsed_map
-            print(f"[Cảnh báo] Lỗi thẩm định Gemma 4 cho comment #{chunk_pairs[0][0]}: {exc}")
+            print(f"[Cảnh báo] Lỗi thẩm định {self.display_name} cho comment #{chunk_pairs[0][0]}: {exc}")
             return {}
 
         missing = [pair for pair in chunk_pairs if pair[0] not in parsed_map]
@@ -332,10 +325,12 @@ class GemmaAuditor:
         if total == 0:
             return []
 
-        ok, reason = self.check_ollama_ready()
+        ok, reason = self.check_ready()
         if not ok:
             print(f"[Cảnh báo Giai đoạn 4] {reason}")
             return []
+        if self.llm_client.fallback_used:
+            print(f"[Giai đoạn 4 — Auto AI] {reason}")
 
         scope_norm = str(audit_scope or "all").strip().lower()
         if scope_norm not in {"all", "uncertain"}:
@@ -366,7 +361,7 @@ class GemmaAuditor:
 
         batch_starts = range(0, len(target_indices), self.batch_size)
         iterator = (
-            tqdm(batch_starts, desc="Gemma 4 E2B thẩm định thực tế", unit="batch")
+            tqdm(batch_starts, desc=f"{self.display_name} thẩm định thực tế", unit="batch")
             if show_progress
             else batch_starts
         )
@@ -430,7 +425,7 @@ class GemmaAuditor:
                 "sarcasm_rate_pct": 0.0,
                 "strengths": [],
                 "weaknesses": [],
-                "summary_vi": "Chưa chạy bước thẩm định bằng Gemma 4 E2B.",
+                "summary_vi": f"Chưa chạy bước thẩm định bằng {self.display_name}.",
             }
 
         sarcasm_cnt = sum(1 for _, g in audited_pairs if g.gemma_is_sarcasm)
@@ -465,7 +460,7 @@ class GemmaAuditor:
             f"BỐI CẢNH VIDEO:\n{_format_video_context(media_result)}\n\n"
             f"THỐNG KÊ THẨM ĐỊNH ({len(audited_pairs)} bình luận, {sarcasm_cnt} câu mỉa mai = {sarcasm_rate}%):\n"
             f"{json.dumps(comp_summary, ensure_ascii=False, indent=2)}\n\n"
-            f"MỘT SỐ CÂU HỆ THỐNG HYBRID LỆCH SO VỚI GEMMA 4:\n"
+            f"MỘT SỐ CÂU HỆ THỐNG HYBRID LỆCH SO VỚI {self.display_name.upper()}:\n"
             f"{json.dumps(mismatches, ensure_ascii=False, indent=2)}\n\n"
             "Hãy đưa ra đánh giá tổng quan trung thực xem hệ thống ML/DL đã đánh giá đúng chưa, "
             "mô hình nào khớp thực tế nhất, điểm mạnh và điểm yếu còn tồn tại."
@@ -484,7 +479,13 @@ class GemmaAuditor:
             )
         except Exception as exc:
             best_row = max(
-                [r for r in model_comparison if "Gemma 4" not in str(r.get("model", ""))],
+                [
+                    r
+                    for r in model_comparison
+                    if r.get("tier") != "reference"
+                    and r.get("model_key") != "gemma4"
+                    and "Gemma 4" not in str(r.get("model", ""))
+                ],
                 key=lambda r: float(r.get("agreement_vs_gemma_pct") or 0.0),
                 default={},
             )
@@ -511,6 +512,7 @@ def build_model_comparison(
     audits: Sequence[GemmaAuditItem] | None = None,
     timings: dict[str, Any] | None = None,
     full_models: bool = False,
+    ai_auditor_label: str = "Gemma 4 E2B",
 ) -> dict[str, Any]:
     """Tạo bảng so sánh toàn diện 5 họ Classical ML, Lexicon, Deep Learning (nếu bật Hybrid) và Ensemble."""
     total = len(analyzed)
@@ -725,7 +727,7 @@ def build_model_comparison(
             {
                 "model_key": "gemma4",
                 "tier": "reference",
-                "model": "Gemma 4 E2B (Thẩm định ngữ cảnh)",
+                "model": f"{ai_auditor_label} (Thẩm định ngữ cảnh)",
                 "family": "Multimodal LLM Reference",
                 "total_comments": n_aud,
                 "pos_count": g_pos,
@@ -823,7 +825,7 @@ def build_model_comparison(
             {
                 "model_key": "gemma4_emo",
                 "tier": "reference",
-                "model": "Gemma 4 E2B (Emotion)",
+                "model": f"{ai_auditor_label} (Emotion)",
                 "family": "Multimodal LLM Reference",
                 "agreement_vs_gemma_pct": 100.0,
                 "macro_f1_vs_gemma": 1.0,
