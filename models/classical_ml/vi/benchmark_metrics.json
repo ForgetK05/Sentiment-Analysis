@@ -12,14 +12,14 @@
   "polarity_ensemble_selection": {
     "selected_method": "oof_stacking_lr",
     "oof_strategy_macro_f1": {
-      "oof_stacking_lr": 0.7664,
+      "oof_stacking_lr": 0.7662,
       "top4_weighted_soft_vote": 0.7657,
-      "top4_uniform_soft_vote": 0.7657
+      "top4_uniform_soft_vote": 0.7656
     },
     "oof_base_macro_f1": {
       "tfidf_nb": 0.7226,
       "tfidf_cnb": 0.7263,
-      "tfidf_lr": 0.7614,
+      "tfidf_lr": 0.761,
       "tfidf_ridge": 0.7628,
       "tfidf_sgd": 0.762,
       "tfidf_svm": 0.758,
@@ -150,26 +150,26 @@
       }
     },
     "tfidf_lr": {
-      "accuracy": 0.6225,
-      "macro_f1": 0.6249,
-      "weighted_f1": 0.6251,
+      "accuracy": 0.6233,
+      "macro_f1": 0.6257,
+      "weighted_f1": 0.626,
       "per_class": {
         "POS": {
-          "precision": 0.7639,
-          "recall": 0.5583,
-          "f1": 0.6451,
+          "precision": 0.7668,
+          "recall": 0.557,
+          "f1": 0.6453,
           "support": 1553
         },
         "NEU": {
-          "precision": 0.5069,
-          "recall": 0.7431,
-          "f1": 0.6027,
+          "precision": 0.5071,
+          "recall": 0.7438,
+          "f1": 0.6031,
           "support": 1526
         },
         "NEG": {
-          "precision": 0.6924,
-          "recall": 0.5726,
-          "f1": 0.6268,
+          "precision": 0.693,
+          "recall": 0.5756,
+          "f1": 0.6288,
           "support": 1694
         }
       },
@@ -181,19 +181,19 @@
         ],
         "matrix": [
           [
-            867,
-            507,
+            865,
+            509,
             179
           ],
           [
-            140,
-            1134,
-            252
+            138,
+            1135,
+            253
           ],
           [
-            128,
-            596,
-            970
+            125,
+            594,
+            975
           ]
         ]
       },
@@ -563,25 +563,25 @@
       }
     },
     "ml_ensemble": {
-      "accuracy": 0.652,
-      "macro_f1": 0.6519,
-      "weighted_f1": 0.6528,
+      "accuracy": 0.6516,
+      "macro_f1": 0.6513,
+      "weighted_f1": 0.6522,
       "per_class": {
         "POS": {
           "precision": 0.7368,
-          "recall": 0.6561,
-          "f1": 0.6941,
+          "recall": 0.6581,
+          "f1": 0.6952,
           "support": 1553
         },
         "NEU": {
-          "precision": 0.5808,
-          "recall": 0.6003,
-          "f1": 0.5904,
+          "precision": 0.5825,
+          "recall": 0.5924,
+          "f1": 0.5874,
           "support": 1526
         },
         "NEG": {
-          "precision": 0.6492,
-          "recall": 0.6948,
+          "precision": 0.6456,
+          "recall": 0.6989,
           "f1": 0.6712,
           "support": 1694
         }
@@ -594,19 +594,19 @@
         ],
         "matrix": [
           [
-            1019,
-            303,
-            231
+            1022,
+            295,
+            236
           ],
           [
-            205,
-            916,
-            405
+            208,
+            904,
+            414
           ],
           [
-            159,
-            358,
-            1177
+            157,
+            353,
+            1184
           ]
         ]
       }
@@ -1555,127 +1555,127 @@
       "NEG": [
         {
           "feature": "char_tfidf__ ( ",
-          "weight": 5.0981
+          "weight": 5.1526
         },
         {
           "feature": "word_tfidf__không đẹp",
-          "weight": 3.9598
+          "weight": 3.9601
         },
         {
           "feature": "word_tfidf__không giống",
-          "weight": 2.9643
+          "weight": 2.9695
         },
         {
           "feature": "word_tfidf__không được",
-          "weight": 2.7583
+          "weight": 2.7515
         },
         {
           "feature": "word_tfidf__giảng_viên này",
-          "weight": 2.7242
+          "weight": 2.7298
         },
         {
           "feature": "word_tfidf__không đúng",
-          "weight": 2.5816
-        },
-        {
-          "feature": "word_tfidf__ngu",
-          "weight": 2.4044
+          "weight": 2.6128
         },
         {
           "feature": "word_tfidf__thiếu sự",
-          "weight": 2.3867
+          "weight": 2.4025
+        },
+        {
+          "feature": "word_tfidf__ngu",
+          "weight": 2.3943
         },
         {
           "feature": "word_tfidf__không có",
-          "weight": 2.3801
+          "weight": 2.3696
         },
         {
           "feature": "word_tfidf__không đủ",
-          "weight": 2.3028
+          "weight": 2.3261
         }
       ],
       "NEU": [
         {
           "feature": "char_tfidf__ ! ",
-          "weight": 4.2131
+          "weight": 4.2649
         },
         {
           "feature": "word_tfidf__nhưng đẹp",
-          "weight": 2.4172
+          "weight": 2.4428
         },
         {
           "feature": "word_tfidf__bt",
-          "weight": 2.1999
+          "weight": 2.206
         },
         {
           "feature": "word_tfidf__nên",
-          "weight": 2.1405
+          "weight": 2.1594
         },
         {
           "feature": "char_tfidf__ : ",
-          "weight": 2.0917
+          "weight": 2.1085
         },
         {
           "feature": "word_tfidf__giao hàng",
-          "weight": 2.0271
+          "weight": 2.0555
         },
         {
           "feature": "word_tfidf__không nhỉ",
-          "weight": 1.9567
+          "weight": 1.9698
         },
         {
           "feature": "word_tfidf__khác nhau",
-          "weight": 1.9484
+          "weight": 1.9677
         },
         {
           "feature": "word_tfidf__bất_ngờ",
-          "weight": 1.9152
+          "weight": 1.9235
         },
         {
           "feature": "word_tfidf__nhưng",
-          "weight": 1.8994
+          "weight": 1.9099
         }
       ],
       "POS": [
         {
           "feature": "word_tfidf__không bị",
-          "weight": 3.5734
+          "weight": 3.6133
         },
         {
           "feature": "word_tfidf__không cần",
-          "weight": 2.8238
+          "weight": 2.8576
         },
         {
           "feature": "char_tfidf__ ok",
-          "weight": 2.8019
+          "weight": 2.8006
         },
         {
           "feature": "word_tfidf__đẹp",
-          "weight": 2.777
+          "weight": 2.776
         },
         {
           "feature": "char_tfidf__đẹp",
-          "weight": 2.6286
-        },
-        {
-          "feature": "char_tfidf__ok ",
-          "weight": 2.3985
+          "weight": 2.641
         },
         {
           "feature": "word_tfidf__5 sao",
-          "weight": 2.3866
+          "weight": 2.4013
+        },
+        {
+          "feature": "char_tfidf__ok ",
+          "weight": 2.4003
         },
         {
           "feature": "char_tfidf__ 🤣 ",
-          "weight": 2.315
+          "weight": 2.3355
         },
         {
           "feature": "word_tfidf__không sao",
-          "weight": 2.2437
+          "weight": 2.2565
         },
         {
           "feature": "char_tfidf__ đẹ",
-          "weight": 2.2271
+          "weight": 2.2361
         }
       ]
     },
@@ -1687,7 +1687,7 @@
         },
         {
           "feature": "word_tfidf__quá đáng",
-          "weight": 2.0895
+          "weight": 2.0894
         },
         {
           "feature": "word_tfidf__đéo",

@@ -12,14 +12,14 @@
   "polarity_ensemble_selection": {
     "selected_method": "oof_stacking_lr",
     "oof_strategy_macro_f1": {
-      "oof_stacking_lr": 0.6655,
-      "top4_weighted_soft_vote": 0.6597,
-      "top4_uniform_soft_vote": 0.6596
+      "oof_stacking_lr": 0.6654,
+      "top4_weighted_soft_vote": 0.66,
+      "top4_uniform_soft_vote": 0.6595
     },
     "oof_base_macro_f1": {
       "tfidf_nb": 0.6362,
       "tfidf_cnb": 0.6362,
-      "tfidf_lr": 0.6575,
+      "tfidf_lr": 0.6574,
       "tfidf_ridge": 0.6461,
       "tfidf_sgd": 0.6531,
       "tfidf_svm": 0.6367,
@@ -150,26 +150,26 @@
       }
     },
     "tfidf_lr": {
-      "accuracy": 0.6254,
-      "macro_f1": 0.6226,
-      "weighted_f1": 0.6254,
+      "accuracy": 0.6259,
+      "macro_f1": 0.623,
+      "weighted_f1": 0.6259,
       "per_class": {
         "POS": {
-          "precision": 0.582,
+          "precision": 0.5809,
           "recall": 0.6349,
-          "f1": 0.6073,
+          "f1": 0.6067,
           "support": 2375
         },
         "NEU": {
-          "precision": 0.6708,
-          "recall": 0.5897,
-          "f1": 0.6276,
+          "precision": 0.6709,
+          "recall": 0.591,
+          "f1": 0.6285,
           "support": 5937
         },
         "NEG": {
-          "precision": 0.5975,
-          "recall": 0.673,
-          "f1": 0.633,
+          "precision": 0.5991,
+          "recall": 0.6725,
+          "f1": 0.6337,
           "support": 3972
         }
       },
@@ -182,18 +182,18 @@
         "matrix": [
           [
             1508,
-            661,
-            206
+            663,
+            204
           ],
           [
-            841,
-            3501,
-            1595
+            845,
+            3509,
+            1583
           ],
           [
-            242,
-            1057,
-            2673
+            243,
+            1058,
+            2671
           ]
         ]
       },
@@ -563,26 +563,26 @@
       }
     },
     "ml_ensemble": {
-      "accuracy": 0.634,
-      "macro_f1": 0.6334,
-      "weighted_f1": 0.6331,
+      "accuracy": 0.6334,
+      "macro_f1": 0.6327,
+      "weighted_f1": 0.6325,
       "per_class": {
         "POS": {
-          "precision": 0.5993,
-          "recall": 0.6518,
-          "f1": 0.6244,
+          "precision": 0.5981,
+          "recall": 0.6509,
+          "f1": 0.6234,
           "support": 2375
         },
         "NEU": {
-          "precision": 0.6914,
-          "recall": 0.569,
-          "f1": 0.6242,
+          "precision": 0.691,
+          "recall": 0.5683,
+          "f1": 0.6237,
           "support": 5937
         },
         "NEG": {
-          "precision": 0.5944,
-          "recall": 0.7205,
-          "f1": 0.6514,
+          "precision": 0.5941,
+          "recall": 0.7203,
+          "f1": 0.6511,
           "support": 3972
         }
       },
@@ -594,19 +594,19 @@
         ],
         "matrix": [
           [
-            1548,
-            628,
-            199
+            1546,
+            629,
+            200
           ],
           [
-            805,
-            3378,
-            1754
+            808,
+            3374,
+            1755
           ],
           [
-            230,
+            231,
             880,
-            2862
+            2861
           ]
         ]
       }
@@ -1555,127 +1555,127 @@
       "NEG": [
         {
           "feature": "char_tfidf__ :(",
-          "weight": 3.3482
+          "weight": 3.3559
         },
         {
           "feature": "char_tfidf__:( ",
-          "weight": 3.2126
+          "weight": 3.2184
         },
         {
           "feature": "char_tfidf__uck",
-          "weight": 2.8993
+          "weight": 2.9095
         },
         {
           "feature": "char_tfidf__ :( ",
-          "weight": 2.5289
+          "weight": 2.5335
         },
         {
           "feature": "char_tfidf__fuc",
-          "weight": 2.4478
+          "weight": 2.4587
         },
         {
           "feature": "char_tfidf__fuck",
-          "weight": 2.4359
+          "weight": 2.4464
         },
         {
           "feature": "char_tfidf__ los",
-          "weight": 2.2455
+          "weight": 2.2479
         },
         {
           "feature": "word_tfidf__fuck",
-          "weight": 2.2319
+          "weight": 2.2439
         },
         {
           "feature": "char_tfidf__shit",
-          "weight": 2.2254
+          "weight": 2.2322
         },
         {
           "feature": "word_tfidf__ass",
-          "weight": 2.1889
+          "weight": 2.1841
         }
       ],
       "NEU": [
         {
           "feature": "word_tfidf__w",
-          "weight": 1.9427
+          "weight": 1.937
         },
         {
           "feature": "word_tfidf__bad blood",
-          "weight": 1.3712
-        },
-        {
-          "feature": "word_tfidf__is there",
-          "weight": 1.2632
+          "weight": 1.3664
         },
         {
           "feature": "word_tfidf__gucci",
-          "weight": 1.2606
+          "weight": 1.2685
+        },
+        {
+          "feature": "word_tfidf__is there",
+          "weight": 1.257
         },
         {
           "feature": "word_tfidf__at",
-          "weight": 1.2505
+          "weight": 1.2447
         },
         {
           "feature": "word_tfidf__do you",
-          "weight": 1.2194
+          "weight": 1.2173
         },
         {
           "feature": "word_tfidf__it be",
-          "weight": 1.1957
+          "weight": 1.1832
         },
         {
           "feature": "word_tfidf__says he",
-          "weight": 1.164
+          "weight": 1.1569
         },
         {
           "feature": "word_tfidf__user so",
-          "weight": 1.1221
+          "weight": 1.1126
         },
         {
-          "feature": "word_tfidf__ps4",
-          "weight": 1.1164
+          "feature": "word_tfidf__are you",
+          "weight": 1.1101
         }
       ],
       "POS": [
         {
           "feature": "char_tfidf__ :)",
-          "weight": 3.0399
+          "weight": 3.0508
         },
         {
           "feature": "char_tfidf__:) ",
-          "weight": 2.8008
+          "weight": 2.8195
         },
         {
           "feature": "word_tfidf__fun",
-          "weight": 2.3697
+          "weight": 2.3749
         },
         {
           "feature": "word_tfidf__can t wait",
-          "weight": 2.3436
+          "weight": 2.3432
         },
         {
           "feature": "word_tfidf__i like",
-          "weight": 2.3342
+          "weight": 2.3125
         },
         {
           "feature": "word_tfidf__t wait",
-          "weight": 2.2631
+          "weight": 2.2632
         },
         {
           "feature": "char_tfidf__ :) ",
-          "weight": 2.0948
+          "weight": 2.1096
         },
         {
           "feature": "char_tfidf__fun",
-          "weight": 1.6993
+          "weight": 1.6983
         },
         {
           "feature": "word_tfidf__glad",
-          "weight": 1.6334
+          "weight": 1.6435
         },
         {
           "feature": "char_tfidf__)\" ",
-          "weight": 1.6118
+          "weight": 1.6059
         }
       ]
     },
@@ -1729,22 +1729,14 @@
         },
         {
           "feature": "social_lex__neg_lex_strength",
-          "weight": 1.6002
+          "weight": 1.6001
         },
         {
           "feature": "social_lex__neg_lex_score",
           "weight": 1.4504
         },
         {
-          "feature": "word_tfidf__completely grossed out",
-          "weight": 1.1121
-        },
-        {
-          "feature": "word_tfidf__attitude completely",
-          "weight": 1.1121
-        },
-        {
-          "feature": "word_tfidf__grossed out",
+          "feature": "word_tfidf__nasty attitude completely",
           "weight": 1.1121
         },
         {
@@ -1752,15 +1744,23 @@
           "weight": 1.1121
         },
         {
-          "feature": "word_tfidf__completely grossed",
+          "feature": "word_tfidf__attitude completely",
           "weight": 1.1121
         },
         {
-          "feature": "word_tfidf__nasty attitude completely",
+          "feature": "word_tfidf__completely grossed out",
           "weight": 1.1121
         },
         {
           "feature": "word_tfidf__attitude completely grossed",
+          "weight": 1.1121
+        },
+        {
+          "feature": "word_tfidf__nasty attitude",
+          "weight": 1.1121
+        },
+        {
+          "feature": "word_tfidf__vile nasty attitude",
           "weight": 1.1121
         }
       ],
@@ -1809,7 +1809,7 @@
       "Fear": [
         {
           "feature": "word_tfidf__distressed",
-          "weight": 2.6473
+          "weight": 2.6474
         },
         {
           "feature": "word_tfidf__shy",
@@ -1863,7 +1863,7 @@
         },
         {
           "feature": "char_tfidf__this ",
-          "weight": 0.927
+          "weight": 0.9271
         },
         {
           "feature": "char_tfidf__ this",
@@ -1874,11 +1874,7 @@
           "weight": 0.9219
         },
         {
-          "feature": "word_tfidf__at 2am on",
-          "weight": 0.9149
-        },
-        {
-          "feature": "word_tfidf__watching this at",
+          "feature": "word_tfidf__2am on my",
           "weight": 0.9149
         },
         {
@@ -1886,7 +1882,11 @@
           "weight": 0.9149
         },
         {
-          "feature": "word_tfidf__this at 2am",
+          "feature": "word_tfidf__feed today",
+          "weight": 0.9149
+        },
+        {
+          "feature": "word_tfidf__2am on",
           "weight": 0.9149
         }
       ],
@@ -1909,14 +1909,14 @@
         },
         {
           "feature": "char_tfidf__depr",
-          "weight": 1.5725
-        },
-        {
-          "feature": "char_tfidf__ #sad",
-          "weight": 1.4493
+          "weight": 1.5726
         },
         {
           "feature": "char_tfidf__#sad",
+          "weight": 1.4493
+        },
+        {
+          "feature": "char_tfidf__ #sad",
           "weight": 1.4493
         },
         {
@@ -1928,7 +1928,7 @@
           "weight": 1.4264
         },
         {
-          "feature": "char_tfidf__epre",
+          "feature": "char_tfidf__epres",
           "weight": 1.4202
         }
       ],
@@ -1958,11 +1958,11 @@
           "weight": 2.7353
         },
         {
-          "feature": "char_tfidf__azed",
+          "feature": "char_tfidf__azed ",
           "weight": 2.6858
         },
         {
-          "feature": "char_tfidf__azed ",
+          "feature": "char_tfidf__azed",
           "weight": 2.6858
         },
         {
