@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 .ipynb_checkpoints/
 .vscode/
+.env
+.env.local
 AI_Local/*/ollama_models/
 models/classical_ml/*/*.joblib
 data/

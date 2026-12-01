@@ -89,6 +89,31 @@ def _build_suptitle(report: dict[str, Any], title_prefix: str = "") -> str:
     return f"{head}\n({subtitle})"
 
 
+def _is_reference_ai_row(r: dict[str, Any]) -> bool:
+    return (
+        r.get("tier") == "reference"
+        or r.get("model_key") in {"gemma4", "gemma4_emo"}
+        or "Gemma 4" in str(r.get("model", ""))
+    )
+
+
+def _get_ai_ref_label(report: dict[str, Any], ref_row: dict[str, Any] | None = None) -> str:
+    audit_status = report.get("ai_audit_status") or {}
+    ai_cfg = report.get("ai_config") or {}
+    label = str(
+        audit_status.get("display_name")
+        or ai_cfg.get("audit_display_name")
+        or ""
+    ).strip()
+    if label:
+        return label
+    if ref_row:
+        raw = str(ref_row.get("model", "")).strip()
+        if raw:
+            return raw.replace(" (Thẩm định ngữ cảnh)", "").replace(" (Emotion)", "")
+    return "Gemma 4 E2B"
+
+
 def _draw_polarity_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
     summary = report.get("sentiment_summary") or {}
     pol_counts = summary.get("polarity_counts") or {}
@@ -98,14 +123,15 @@ def _draw_polarity_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
 
     comp = report.get("model_comparison") or {}
     pol_models = comp.get("polarity_models") or []
-    gemma_row = next((r for r in pol_models if "Gemma 4" in str(r.get("model", ""))), None)
+    gemma_row = next((r for r in pol_models if _is_reference_ai_row(r)), None)
+    ai_ref_label = _get_ai_ref_label(report, gemma_row)
 
     x_idx = [0, 1, 2]
     if gemma_row:
         g_vals = [int(gemma_row["pos_count"]), int(gemma_row["neu_count"]), int(gemma_row["neg_count"])]
         w = 0.36
         b1 = ax.bar([x - w / 2 for x in x_idx], sys_vals, width=w, label="Hệ thống", color="#3498db")
-        b2 = ax.bar([x + w / 2 for x in x_idx], g_vals, width=w, label="Gemma 4 E2B", color="#e67e22")
+        b2 = ax.bar([x + w / 2 for x in x_idx], g_vals, width=w, label=ai_ref_label, color="#e67e22")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=2, frameon=False, fontsize=8.5)
         max_v = max(sys_vals + g_vals + [1])
         for bar in list(b1) + list(b2):
@@ -119,7 +145,7 @@ def _draw_polarity_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
                 fontsize=8.5,
             )
         ax.set_ylim(0, max_v * 1.2 + 2)
-        ax.set_title("Sắc thái Polarity: Hệ thống vs Gemma 4 E2B", pad=22)
+        ax.set_title(f"Sắc thái Polarity: Hệ thống vs {ai_ref_label}", pad=22)
     else:
         colors = ["#2ecc71", "#95a5a6", "#e74c3c"]
         bars = ax.bar(x_idx, sys_vals, color=colors)
@@ -299,7 +325,9 @@ def _draw_keywords_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
 def _draw_model_comparison_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
     comp = report.get("model_comparison") or {}
     pol_models = comp.get("polarity_models") or []
-    non_ref_models = [r for r in pol_models if "Gemma 4" not in str(r.get("model", ""))]
+    ref_row = next((r for r in pol_models if _is_reference_ai_row(r)), None)
+    ai_ref_label = _get_ai_ref_label(report, ref_row)
+    non_ref_models = [r for r in pol_models if not _is_reference_ai_row(r)]
     has_dl_models = any(r.get("family") == "Deep Learning" for r in non_ref_models)
 
     if not non_ref_models:
@@ -324,12 +352,14 @@ def _draw_model_comparison_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
         agrees = [float(r.get("agreement_vs_gemma_pct") or 0.0) for r in non_ref_models]
         f1s = [float(r.get("macro_f1_vs_gemma") or 0.0) * 100.0 for r in non_ref_models]
         h = 0.36
-        ax.barh([y - h / 2 for y in y_pos], agrees, height=h, label="Agreement (%) vs Gemma 4", color="#2980b9")
-        ax.barh([y + h / 2 for y in y_pos], f1s, height=h, label="Macro-F1 (%) vs Gemma 4", color="#8e44ad")
+        ax.barh([y - h / 2 for y in y_pos], agrees, height=h, label=f"Agreement (%) vs {ai_ref_label}", color="#2980b9")
+        ax.barh([y + h / 2 for y in y_pos], f1s, height=h, label=f"Macro-F1 (%) vs {ai_ref_label}", color="#8e44ad")
         ax.set_xlim(0, 112)
         ax.set_xlabel("Tỷ lệ khớp thực tế (%)")
         ax.set_title(
-            "Hiệu năng theo Họ mô hình vs Gemma 4" if has_dl_models else "Hiệu năng các họ Classical ML vs Gemma 4",
+            f"Hiệu năng theo Họ mô hình vs {ai_ref_label}"
+            if has_dl_models
+            else f"Hiệu năng các họ Classical ML vs {ai_ref_label}",
             pad=28,
         )
         ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False, fontsize=8.5)
@@ -474,7 +504,7 @@ def plot_models_dashboard(
     pol_models = comp.get("polarity_models") or []
     speed_rows = [
         r for r in pol_models
-        if r.get("inference_time_sec") is not None and "Gemma 4" not in str(r.get("model", ""))
+        if r.get("inference_time_sec") is not None and not _is_reference_ai_row(r)
     ]
     if speed_rows:
         s_labels = [_short_model_label(r) for r in speed_rows]

@@ -12,6 +12,11 @@ import cv2
 import numpy as np
 import requests
 
+from src.models.llm_client import (
+    DEFAULT_OLLAMA_URL,
+    LLMClient,
+)
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
@@ -267,12 +272,12 @@ class MediaAnalysisResult:
 
 
 class MediaAnalyzer:
-    """Giai đoạn 1 (AI Đầu vào): Trích xuất khung hình/âm thanh và gọi Gemma 4 E2B qua Ollama."""
+    """Giai đoạn 1 (AI Đầu vào): Trích xuất khung hình/âm thanh và tự động gọi Gemma 4 (Local) hoặc Gemini API."""
 
     def __init__(
         self,
-        ollama_url: str = "http://localhost:11434",
-        model_name: str = "gemma4-e2b-opt",
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+        model_name: str | None = None,
         whisper_model: str = "small",
         whisper_device: str = "cpu",
         whisper_compute_type: str = "int8",
@@ -284,9 +289,22 @@ class MediaAnalyzer:
         enable_two_pass_slideshow: bool = True,
         two_pass_batch_size: int = 4,
         timeout: int = 180,
+        gemini_model: str | None = None,
+        gemini_api_key: str | None = None,
+        env_path: str | Path | None = None,
     ) -> None:
-        self.ollama_url = ollama_url.rstrip("/")
-        self.model_name = model_name
+        self.llm_client = LLMClient(
+            ollama_url=ollama_url,
+            model_name=model_name,
+            gemini_model=gemini_model,
+            gemini_api_key=gemini_api_key,
+            temperature=temperature,
+            num_ctx=num_ctx,
+            repeat_penalty=repeat_penalty,
+            timeout=timeout,
+            env_path=env_path,
+        )
+        self.ollama_url = self.llm_client.ollama_url
         self.whisper_model = whisper_model
         self.whisper_device = whisper_device
         self.whisper_compute_type = whisper_compute_type
@@ -299,6 +317,22 @@ class MediaAnalyzer:
         self.two_pass_batch_size = max(1, int(two_pass_batch_size))
         self.timeout = timeout
         self._whisper: Any = None
+
+    @property
+    def active_provider(self) -> str:
+        return self.llm_client.active_provider
+
+    @property
+    def model_name(self) -> str:
+        return self.llm_client.model_name
+
+    @property
+    def display_name(self) -> str:
+        return self.llm_client.display_name
+
+    def check_ready(self, timeout: float = 6.0) -> tuple[bool, str]:
+        """Kiểm tra nhanh kết nối tới backend AI (Local Ollama hoặc Google Gemini API)."""
+        return self.llm_client.check_ready(timeout=timeout)
 
     @staticmethod
     def _resize_frame_bgr(frame: np.ndarray, max_side: int) -> np.ndarray:
@@ -692,40 +726,11 @@ class MediaAnalyzer:
         schema: dict[str, Any],
         think: bool = False,
     ) -> str:
-        payload = {
-            "model": self.model_name,
-            "stream": False,
-            "think": think,
-            "format": schema,
-            "options": {
-                "temperature": self.temperature,
-                "top_p": 0.9,
-                "num_ctx": self.num_ctx,
-                "repeat_penalty": self.repeat_penalty,
-            },
-            "messages": messages,
-        }
-
-        try:
-            resp = requests.post(
-                f"{self.ollama_url}/api/chat",
-                json=payload,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-        except requests.exceptions.ConnectionError as exc:
-            raise ConnectionError(
-                f"Không kết nối được tới Ollama tại {self.ollama_url}. "
-                "Hãy kiểm tra container Docker `gemma4-e2b` đã khởi động chưa "
-                "(chạy `docker compose up -d` trong thư mục AI_Local/gemma4-e2b)."
-            ) from exc
-        except requests.exceptions.HTTPError as exc:
-            detail = exc.response.text if exc.response is not None else str(exc)
-            raise RuntimeError(
-                f"Ollama trả về lỗi khi phân tích với model `{self.model_name}`: {detail}"
-            ) from exc
-
-        return str(resp.json().get("message", {}).get("content", "") or "")
+        return self.llm_client.chat_json_text(
+            messages=messages,
+            schema=schema,
+            think=think,
+        )
 
     def unload_whisper_model(self) -> None:
         """Giải phóng Faster-Whisper khỏi RAM trước khi nạp PhoBERT/ViSoBERT."""
@@ -734,15 +739,8 @@ class MediaAnalyzer:
             gc.collect()
 
     def unload_ollama_model(self) -> None:
-        """Giải phóng model Gemma 4 khỏi VRAM trước khi chạy các mô hình NLP/DL."""
-        try:
-            requests.post(
-                f"{self.ollama_url}/api/chat",
-                json={"model": self.model_name, "keep_alive": 0},
-                timeout=15,
-            )
-        except requests.RequestException:
-            pass
+        """Giải phóng model local khỏi VRAM trước khi chạy các mô hình NLP/DL."""
+        self.llm_client.unload_local_model()
 
     def _sample_image_paths(self, paths: list[Path], limit: int | None = None) -> list[Path]:
         cap = self.max_frames if limit is None else max(1, limit)
