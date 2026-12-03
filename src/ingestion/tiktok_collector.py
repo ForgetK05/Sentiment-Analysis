@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
 import io
 import json
 import re
 import shutil
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -15,6 +17,24 @@ from typing import Any, Callable, Sequence
 import pandas as pd
 import requests
 from PIL import Image, UnidentifiedImageError
+
+
+def _ensure_windows_proactor_loop() -> None:
+    """Đảm bảo thread hiện tại trên Windows dùng ProactorEventLoop để Playwright mở subprocess."""
+    if sys.platform != "win32":
+        return
+    policy_cls = getattr(asyncio, "WindowsProactorEventLoopPolicy", None)
+    if policy_cls is not None and not isinstance(asyncio.get_event_loop_policy(), policy_cls):
+        asyncio.set_event_loop_policy(policy_cls())
+    try:
+        loop = asyncio.get_event_loop()
+        if not isinstance(loop, asyncio.ProactorEventLoop):
+            if not loop.is_running():
+                loop.close()
+            asyncio.set_event_loop(asyncio.new_event_loop())
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
 
 COMMENT_COLUMN_CANDIDATES = (
     "comment",
@@ -31,9 +51,7 @@ _COMMENT_CSV_COLUMNS: tuple[str, ...] = (
     "comment",
     "comment_id",
     "is_reply",
-    "parent_comment_id",
-    "reply_to_comment_id",
-    "reply_to_username",
+    "reply_id",
     "username",
     "nickname",
     "likes",
@@ -41,6 +59,22 @@ _COMMENT_CSV_COLUMNS: tuple[str, ...] = (
     "created_at",
     "post_url",
 )
+
+_NORMALIZED_COMMENT_COLUMNS: tuple[str, ...] = (
+    "comment",
+    "comment_id",
+    "is_reply",
+    "parent_comment_id",
+    "reply_to_comment_id",
+    "username",
+    "nickname",
+    "likes",
+    "reply_count",
+    "created_at",
+    "post_url",
+)
+
+DEFAULT_BROWSER_PROFILE_DIR = Path(".browser_profile") / "tiktok_edge"
 
 
 def _clean_id(val: Any) -> str:
@@ -219,6 +253,66 @@ def _cleanup_empty_dir(path: Path) -> None:
         pass
 
 
+def _open_persistent_browser_context(
+    playwright_obj: Any,
+    browser_channel: str | None = "msedge",
+    headless: bool = False,
+    user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,
+) -> tuple[Any, Any, bool]:
+    """Mở context trình duyệt có lưu phiên đăng nhập/cookies (Persistent Context) với fallback an toàn."""
+    launch_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--disable-notifications",
+        "--mute-audio",
+    ]
+    ignore_args = ["--enable-automation", "--no-sandbox"]
+
+    if user_data_dir is not None:
+        profile_path = Path(user_data_dir)
+        profile_path.mkdir(parents=True, exist_ok=True)
+        try:
+            kwargs: dict[str, Any] = {
+                "user_data_dir": str(profile_path),
+                "headless": headless,
+                "viewport": {"width": 1280, "height": 860},
+                "locale": "vi-VN",
+                "args": launch_args,
+                "ignore_default_args": ignore_args,
+            }
+            if browser_channel:
+                kwargs["channel"] = browser_channel
+            context = playwright_obj.chromium.launch_persistent_context(**kwargs)
+            page = context.pages[0] if context.pages else context.new_page()
+            return context, page, True
+        except Exception as exc:
+            print(f"[Cảnh báo] Không mở được Persistent Profile ({exc}), chuyển sang phiên tạm thời...")
+
+    browser_kwargs: dict[str, Any] = {
+        "headless": headless,
+        "args": launch_args,
+        "ignore_default_args": ignore_args,
+    }
+    if browser_channel:
+        browser_kwargs["channel"] = browser_channel
+    browser = playwright_obj.chromium.launch(**browser_kwargs)
+    context = browser.new_context(
+        viewport={"width": 1280, "height": 860},
+        locale="vi-VN",
+    )
+    page = context.new_page()
+    return context, page, False
+
+
+def _is_logged_in_tiktok(context: Any) -> bool:
+    """Kiểm tra nhanh xem profile hiện tại đã có cookie đăng nhập TikTok chưa."""
+    try:
+        cookies = context.cookies("https://www.tiktok.com")
+        auth_names = {"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "sid_guard"}
+        return any(c.get("name") in auth_names and c.get("value") for c in cookies)
+    except Exception:
+        return False
+
+
 def _find_image_post_struct(obj: Any) -> dict[str, Any] | None:
     """Tìm đệ quy dict chứa `imagePost.images` trong JSON cấu trúc TikTok."""
     if isinstance(obj, dict):
@@ -242,12 +336,10 @@ def _extract_item_struct_from_universal_data(data: dict[str, Any]) -> dict[str, 
     if not isinstance(data, dict):
         return None
 
-    # 1. API /api/item/detail/ -> itemInfo.itemStruct
     item_info = data.get("itemInfo")
     if isinstance(item_info, dict) and isinstance(item_info.get("itemStruct"), dict):
         return item_info["itemStruct"]
 
-    # 2. __UNIVERSAL_DATA_FOR_REHYDRATION__ -> __DEFAULT_SCOPE__
     default_scope = data.get("__DEFAULT_SCOPE__")
     if isinstance(default_scope, dict):
         for scope_key in ("webapp.video-detail", "webapp.reflow.video.detail"):
@@ -257,14 +349,12 @@ def _extract_item_struct_from_universal_data(data: dict[str, Any]) -> dict[str, 
                 if isinstance(scope_info, dict) and isinstance(scope_info.get("itemStruct"), dict):
                     return scope_info["itemStruct"]
 
-    # 3. SIGI_STATE -> ItemModule
     item_module = data.get("ItemModule")
     if isinstance(item_module, dict):
         for val in item_module.values():
             if isinstance(val, dict) and val.get("imagePost"):
                 return val
 
-    # 4. Quét đệ quy dự phòng
     return _find_image_post_struct(data)
 
 
@@ -501,6 +591,64 @@ def _extract_dom_photo_urls(page: Any) -> list[str]:
         return []
 
 
+def _dismiss_tiktok_login_modal(page: Any) -> bool:
+    """Tự động đóng popup đăng nhập/khách nếu xuất hiện để giảm thao tác thủ công."""
+    try:
+        return bool(
+            page.evaluate(
+                """() => {
+                    const closeSelectors = [
+                        '[data-e2e="modal-close-inner-button"]',
+                        'div[role="dialog"] button[aria-label*="Close"]',
+                        'div[role="dialog"] button[aria-label*="Đóng"]',
+                        'div[id*="login"] [class*="Close"]',
+                    ];
+                    for (const sel of closeSelectors) {
+                        const btn = document.querySelector(sel);
+                        if (btn) {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    const guestBtns = Array.from(document.querySelectorAll('div[role="dialog"] div, div[role="dialog"] button'));
+                    for (const el of guestBtns) {
+                        const txt = (el.innerText || '').trim().toLowerCase();
+                        if (txt === 'tiếp tục với tư cách khách' || txt === 'continue as guest') {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+def _has_blocking_captcha_or_login(page: Any) -> bool:
+    """Kiểm tra xem trang có đang bị chặn bởi Captcha hoặc hộp thoại đăng nhập bắt buộc không."""
+    try:
+        return bool(
+            page.evaluate(
+                """() => {
+                    const captcha = document.querySelector('#captcha-verify-image, [id*="captcha"], [class*="captcha_verify"]');
+                    if (captcha && captcha.offsetParent !== null) return true;
+                    const dialog = document.querySelector('div[role="dialog"]');
+                    if (dialog && dialog.offsetParent !== null) {
+                        const txt = (dialog.innerText || '').toLowerCase();
+                        if (txt.includes('đăng nhập') || txt.includes('log in') || txt.includes('xác minh') || txt.includes('verify')) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
 def _expand_visible_replies(
     page: Any,
     collected: dict[str, dict[str, Any]],
@@ -508,13 +656,19 @@ def _expand_visible_replies(
     get_resolved_url: Callable[[], str],
     max_comments: int,
     max_replies_per_comment: int | None = None,
-    reply_pause_sec: float = 1.5,
+    reply_pause_sec: float = 0.8,
 ) -> int:
-    """Tự động bấm các nút 'Xem thêm câu trả lời / View replies' đang hiển thị trên DOM."""
+    """Tự động bấm tối đa 1-2 nhịp nút 'Xem thêm câu trả lời' cho mỗi thread để tránh nghẽn tốc độ."""
+    if max_replies_per_comment is not None and max_replies_per_comment <= 0:
+        return 0
+
     total_added = 0
     consecutive_empty = 0
+    max_clicks_per_scroll = 8
 
-    while len(collected) < max_comments:
+    for _ in range(max_clicks_per_scroll):
+        if len(collected) >= max_comments:
+            break
         try:
             target_info = page.evaluate(
                 r"""(maxPerComment) => {
@@ -552,7 +706,6 @@ def _expand_visible_replies(
                         matched.push(el);
                     }
 
-                    // Ưu tiên node bên trong nhất để tránh bấm trùng container cha/con
                     const innermost = matched.filter(
                         (el) => !matched.some((other) => other !== el && el.contains(other))
                     );
@@ -561,7 +714,9 @@ def _expand_visible_replies(
                         const container = el.closest('[class*="DivCommentObjectWrapper"], [class*="DivCommentItemContainer"]') || el.parentElement;
                         if (!container) continue;
                         const stalls = parseInt(container.dataset.agyReplyStalls || '0', 10);
-                        if (stalls >= 2) continue;
+                        if (stalls >= 1) continue;
+                        const clicks = parseInt(container.dataset.agyReplyClicks || '0', 10);
+                        if (clicks >= 2) continue;
                         const loaded = parseInt(container.dataset.agyRepliesLoaded || '0', 10);
                         if (maxPerComment !== null && loaded >= maxPerComment) continue;
 
@@ -588,23 +743,22 @@ def _expand_visible_replies(
 
         clicked = False
         try:
-            btn.scroll_into_view_if_needed(timeout=1500)
-            btn.click(timeout=1500)
+            btn.click(timeout=800)
             clicked = True
         except Exception:
             try:
-                btn.click(force=True, timeout=1500)
+                btn.click(force=True, timeout=800)
                 clicked = True
             except Exception:
                 clicked = False
 
         if clicked:
-            deadline = time.monotonic() + max(0.3, reply_pause_sec)
+            deadline = time.monotonic() + max(0.25, reply_pause_sec)
             while time.monotonic() < deadline:
                 if len(collected) > before_count:
-                    time.sleep(0.25)
+                    time.sleep(0.1)
                     break
-                time.sleep(0.15)
+                time.sleep(0.08)
             if len(collected) == before_count:
                 add_rows(_extract_dom_fallback(page, get_resolved_url(), include_replies=True))
 
@@ -617,6 +771,8 @@ def _expand_visible_replies(
                     """({ threadId, gained }) => {
                         const container = document.querySelector(`[data-agy-thread-id="${threadId}"]`);
                         if (!container) return;
+                        const prevClicks = parseInt(container.dataset.agyReplyClicks || '0', 10);
+                        container.dataset.agyReplyClicks = String(prevClicks + 1);
                         if (gained > 0) {
                             const prev = parseInt(container.dataset.agyRepliesLoaded || '0', 10);
                             container.dataset.agyRepliesLoaded = String(prev + gained);
@@ -635,7 +791,7 @@ def _expand_visible_replies(
             consecutive_empty = 0
         else:
             consecutive_empty += 1
-            if consecutive_empty >= 6:
+            if consecutive_empty >= 3:
                 break
 
     return total_added
@@ -650,10 +806,10 @@ def _scroll_and_collect_comments_on_page(
     max_scrolls: int,
     scroll_pause_sec: float,
     include_replies: bool = True,
-    max_replies_per_comment: int | None = None,
-    reply_pause_sec: float = 1.5,
+    max_replies_per_comment: int | None = 3,
+    reply_pause_sec: float = 0.65,
 ) -> None:
-    """Cuộn danh sách bình luận và gom comment (kèm reply nếu bật) trên trang Playwright đang mở."""
+    """Cuộn danh sách bình luận tốc độ cao và gom comment (kèm reply giới hạn thông minh)."""
     add_rows(_extract_dom_fallback(page, get_resolved_url(), include_replies=include_replies))
     if include_replies and len(collected) < max_comments:
         _expand_visible_replies(
@@ -673,42 +829,40 @@ def _scroll_and_collect_comments_on_page(
             break
 
         before_count = len(collected)
-        for comment_sel in (
-            'div[data-e2e="comment-level-1"], div[data-e2e="comment-level-2"]',
-            '[class*="DivCommentItemContainer"]',
-            '[class*="DivCommentListContainer"] > div',
-        ):
-            try:
-                locs = page.locator(comment_sel)
-                cnt = locs.count()
-                if cnt > 0:
-                    locs.nth(cnt - 1).scroll_into_view_if_needed(timeout=1000)
-                    break
-            except Exception:
-                pass
 
         try:
             page.evaluate(
                 """() => {
+                    const items = document.querySelectorAll(
+                        'div[data-e2e="comment-level-1"], div[data-e2e="comment-level-2"], [class*="DivCommentItemContainer"]'
+                    );
+                    if (items.length > 0) {
+                        items[items.length - 1].scrollIntoView({ behavior: 'instant', block: 'end' });
+                    }
                     const el = document.querySelector('[class*="DivCommentListContainer"], div[data-e2e="comment-level-1"]');
                     let node = el ? el.parentElement : null;
                     while (node && node !== document.body) {
                         const style = window.getComputedStyle(node);
                         const overflowY = style.overflowY;
                         if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 20) {
-                            node.scrollTop += 1400;
+                            node.scrollTop = node.scrollHeight;
                             break;
                         }
                         node = node.parentElement;
                     }
-                    window.scrollBy(0, 1400);
+                    window.scrollBy(0, 2200);
                 }"""
             )
         except Exception:
             pass
 
-        page.keyboard.press("PageDown")
-        time.sleep(scroll_pause_sec)
+        # Chờ thông minh (early-exit): thoát ngay khi API trả về dữ liệu mới thay vì ngủ cứng
+        deadline = time.monotonic() + max(0.4, scroll_pause_sec)
+        while time.monotonic() < deadline:
+            if len(collected) > before_count:
+                time.sleep(0.18)
+                break
+            time.sleep(0.1)
 
         if len(collected) == before_count:
             add_rows(_extract_dom_fallback(page, get_resolved_url(), include_replies=include_replies))
@@ -737,8 +891,8 @@ def _scroll_and_collect_comments_on_page(
 
         if after_count == before_count:
             idle_scrolls += 1
-            if idle_scrolls >= 4:
-                print("Không tải thêm được bình luận mới sau 4 lần cuộn liên tiếp, dừng thu thập.")
+            if idle_scrolls >= 3:
+                print("Không tải thêm được bình luận mới sau 3 lần cuộn liên tiếp, dừng thu thập.")
                 if after_count <= 20:
                     print(
                         "[Gợi ý] TikTok thường giới hạn chỉ hiện 10-20 bình luận đầu nếu chưa đăng nhập trên cửa sổ Edge đó."
@@ -756,11 +910,12 @@ def _download_photo_post_playwright(
     interactive_pause: bool = True,
     max_images: int | None = None,
     collect_comments: bool = False,
-    max_comments: int = 200,
+    max_comments: int = 500,
     max_scrolls: int = 40,
-    scroll_pause_sec: float = 3.0,
+    scroll_pause_sec: float = 1.5,
     include_replies: bool = True,
     max_replies_per_comment: int | None = None,
+    user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,
 ) -> dict[str, Any]:
     """Tầng 2: Dùng Microsoft Edge tải toàn bộ ảnh Photo Mode (và thu thập comment trong cùng phiên nếu cần)."""
     try:
@@ -788,16 +943,14 @@ def _download_photo_post_playwright(
 
     def _run_sync() -> None:
         nonlocal resolved_url, saved_paths
+        _ensure_windows_proactor_loop()
         with sync_playwright() as p:
-            launch_kwargs: dict[str, Any] = {"headless": headless}
-            if browser_channel:
-                launch_kwargs["channel"] = browser_channel
-            browser = p.chromium.launch(**launch_kwargs)
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 860},
-                locale="vi-VN",
+            context, page, _ = _open_persistent_browser_context(
+                p,
+                browser_channel=browser_channel,
+                headless=headless,
+                user_data_dir=user_data_dir,
             )
-            page = context.new_page()
 
             def handle_response(response: Any) -> None:
                 resp_url = response.url
@@ -840,18 +993,21 @@ def _download_photo_post_playwright(
 
             print(f"Đang mở trình duyệt tới bài viết Photo Mode: {url}")
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            time.sleep(3.5)
+            time.sleep(2.5)
+            _dismiss_tiktok_login_modal(page)
             resolved_url = page.url
 
-            if interactive_pause and not headless:
-                print("\n[Tạm dừng] Trên cửa sổ Microsoft Edge vừa mở:")
-                print("  1. Đóng popup đăng nhập (hoặc đăng nhập nếu TikTok yêu cầu).")
-                print("  2. Đảm bảo ảnh bài viết (và phần bình luận nếu cần) đã hiển thị / hoàn tất xác minh.")
+            need_pause = interactive_pause and not headless and (
+                not _is_logged_in_tiktok(context) or _has_blocking_captcha_or_login(page)
+            )
+            if need_pause:
+                print("\n[Tạm dừng] Trên cửa sổ Microsoft Edge vừa mở (chỉ cần đăng nhập 1 lần, hệ thống sẽ tự lưu cookie):")
+                print("  1. Đóng popup đăng nhập (hoặc đăng nhập để TikTok mở khóa toàn bộ comment).")
+                print("  2. Đảm bảo ảnh bài viết & phần bình luận đã hiển thị / hoàn tất xác minh.")
                 input("Khi sẵn sàng, nhấn Enter tại đây để tiếp tục tải ảnh & thu thập...")
 
             resolved_url = page.url
 
-            # Ưu tiên 1: gói /api/item/detail/
             image_url_groups: list[list[str]] = []
             for struct in captured_item_structs:
                 parsed = _parse_photo_item_struct(struct)
@@ -862,7 +1018,6 @@ def _download_photo_post_playwright(
                             photo_meta[k] = parsed[k]
                     break
 
-            # Ưu tiên 2: JSON nhúng trong DOM trang đã render
             if not image_url_groups:
                 try:
                     html = page.content()
@@ -877,7 +1032,6 @@ def _download_photo_post_playwright(
                 except Exception:
                     pass
 
-            # Ưu tiên 3: Quét DOM carousel (+ bấm chuyển slide nếu lazy-load)
             if not image_url_groups:
                 dom_urls: list[str] = []
                 for _ in range(12):
@@ -890,7 +1044,7 @@ def _download_photo_post_playwright(
                     try:
                         if next_btn.is_visible(timeout=400):
                             next_btn.click(timeout=800)
-                            time.sleep(0.5)
+                            time.sleep(0.4)
                         else:
                             break
                     except Exception:
@@ -956,7 +1110,7 @@ def _download_photo_post_playwright(
                     max_replies_per_comment=max_replies_per_comment,
                 )
 
-            browser.close()
+            context.close()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
         executor.submit(_run_sync).result()
@@ -1029,10 +1183,56 @@ def _build_photo_bundle(
     return bundle
 
 
+def _sort_comment_rows_by_likes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort top-level comments by likes and keep each reply below its parent."""
+    roots: list[dict[str, Any]] = []
+    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    orphan_replies: list[dict[str, Any]] = []
+
+    for row in rows:
+        parent_id = str(row.get("parent_comment_id") or "").strip()
+        is_reply = _parse_bool(row.get("is_reply")) or bool(parent_id)
+        if not is_reply:
+            roots.append(row)
+        elif parent_id:
+            replies_by_parent.setdefault(parent_id, []).append(row)
+        else:
+            orphan_replies.append(row)
+
+    def like_count(row: dict[str, Any]) -> int:
+        try:
+            return int(float(row.get("likes") or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    roots.sort(key=like_count, reverse=True)
+
+    ordered: list[dict[str, Any]] = []
+    for root in roots:
+        ordered.append(root)
+        comment_id = str(root.get("comment_id") or "").strip()
+        if comment_id:
+            ordered.extend(replies_by_parent.pop(comment_id, []))
+
+    for replies in replies_by_parent.values():
+        orphan_replies.extend(replies)
+    ordered.extend(orphan_replies)
+    return ordered
+
+
 def _write_comments_csv(rows: list[dict[str, Any]], out_path: Path) -> str:
-    """Xuất danh sách bình luận ra file CSV chuẩn utf-8-sig."""
+    """Sort comments by likes with replies grouped under parents, then save UTF-8-SIG CSV."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(rows, columns=list(_COMMENT_CSV_COLUMNS))
+    export_rows: list[dict[str, Any]] = []
+    for row in _sort_comment_rows_by_likes(rows):
+        export_row = dict(row)
+        is_reply = _parse_bool(row.get("is_reply")) or bool(row.get("parent_comment_id"))
+        export_row["reply_id"] = _clean_id(row.get("comment_id")) if is_reply else ""
+        if is_reply:
+            export_row["comment_id"] = ""
+        export_rows.append(export_row)
+
+    df = pd.DataFrame(export_rows, columns=list(_COMMENT_CSV_COLUMNS))
     df.to_csv(out_path, index=False, encoding="utf-8-sig")
     return str(out_path)
 
@@ -1123,17 +1323,18 @@ def collect_tiktok_post(
     url: str,
     data_dir: str | Path = "data",
     collect_comments: bool = True,
-    max_comments: int = 200,
-    max_scrolls: int = 40,
-    scroll_pause_sec: float = 3.0,
+    max_comments: int = 500,
+    max_scrolls: int = 30,
+    scroll_pause_sec: float = 1.2,
     include_replies: bool = True,
-    max_replies_per_comment: int | None = None,
+    max_replies_per_comment: int | None = 3,
     browser_channel: str | None = "msedge",
     headless: bool = False,
     interactive_pause: bool = True,
     max_images: int | None = None,
+    user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,
 ) -> tuple[TikTokMediaBundle, str | None]:
-    """Tải media + thu thập comment trong một luồng thống nhất (gộp 1 cửa sổ Edge cho Photo Mode khi cần)."""
+    """Tải media + thu thập comment trong một luồng thống nhất (tối ưu tốc độ & lưu cookie đăng nhập)."""
     resolved_url = _resolve_short_url(url)
     post_id = extract_post_id(resolved_url)
     post_data_dir = Path(data_dir) / post_id
@@ -1166,12 +1367,12 @@ def collect_tiktok_post(
                     browser_channel=browser_channel,
                     headless=headless,
                     interactive_pause=interactive_pause,
+                    user_data_dir=user_data_dir,
                 )
             return bundle, crawled_csv
         except Exception as exc:
             ydl_error = exc
 
-    # Tầng 1 HTTP cho Photo Mode: nếu lấy được ảnh luôn thì chỉ cần mở Edge 1 lần cho comment
     http_photo = _try_fetch_photo_post_http(
         resolved_url,
         images_dir=post_data_dir / "images",
@@ -1194,10 +1395,10 @@ def collect_tiktok_post(
                 browser_channel=browser_channel,
                 headless=headless,
                 interactive_pause=interactive_pause,
+                user_data_dir=user_data_dir,
             )
         return bundle, crawled_csv
 
-    # Tầng 2 Playwright: gộp tải ảnh Photo Mode + thu thập bình luận trong CÙNG 1 cửa sổ Edge
     try:
         pw_photo = _download_photo_post_playwright(
             resolved_url,
@@ -1212,6 +1413,7 @@ def collect_tiktok_post(
             scroll_pause_sec=scroll_pause_sec,
             include_replies=include_replies,
             max_replies_per_comment=max_replies_per_comment,
+            user_data_dir=user_data_dir,
         )
     except Exception as pw_exc:
         _cleanup_empty_dir(post_data_dir)
@@ -1256,19 +1458,12 @@ def _build_comment_row(
     reply_to_reply_id = _clean_id(item.get("reply_to_reply_id"))
     parent_id = reply_id or fallback_parent_id
     is_reply = bool(force_is_reply or parent_id)
-    reply_to_username = (
-        str(item.get("reply_to_username") or item.get("reply_to_nickname") or "").strip()
-        if is_reply
-        else ""
-    )
-
     return {
         "comment": text,
         "comment_id": cid,
         "is_reply": is_reply,
         "parent_comment_id": parent_id if is_reply else "",
         "reply_to_comment_id": reply_to_reply_id if is_reply else "",
-        "reply_to_username": reply_to_username,
         "username": str(user.get("unique_id") or "").strip(),
         "nickname": str(user.get("nickname") or "").strip(),
         "likes": int(item.get("digg_count") or 0),
@@ -1380,7 +1575,6 @@ def _extract_dom_fallback(
                 "is_reply": bool(item.get("is_reply", False)),
                 "parent_comment_id": "",
                 "reply_to_comment_id": "",
-                "reply_to_username": "",
                 "username": str(item.get("username") or "").strip(),
                 "nickname": "",
                 "likes": 0,
@@ -1394,16 +1588,17 @@ def _extract_dom_fallback(
 
 def _collect_comments_sync(
     url: str,
-    max_comments: int = 200,                  # Giới hạn số bình luận thu thập tối đa
-    max_scrolls: int = 40,                    # Giới hạn số lần cuộn trang để tải thêm bình luận
-    scroll_pause_sec: float = 3.0,            # Thời gian chờ sau mỗi lần cuộn (giây)
+    max_comments: int = 500,                  # Giới hạn số bình luận thu thập tối đa
+    max_scrolls: int = 30,                    # Giới hạn số lần cuộn trang để tải thêm bình luận
+    scroll_pause_sec: float = 1.2,            # Thời gian chờ tối đa sau mỗi lần cuộn (early-exit khi API về sớm)
     include_replies: bool = True,             # Có thu thập bình luận trả lời (reply) hay không
-    max_replies_per_comment: int | None = None,  # Giới hạn reply mỗi bình luận chính (None = lấy hết tới max_comments)
+    max_replies_per_comment: int | None = 3,  # Giới hạn reply mỗi bình luận chính để tránh cào loãng
     browser_channel: str | None = "msedge",   # Trình duyệt Playwright channel (msedge, chrome, chromium, firefox, webkit)
     headless: bool = False,                   # Chạy trình duyệt ở chế độ không có giao diện
-    interactive_pause: bool = True,           # Tạm dừng để người dùng xác minh captcha hoặc đăng nhập nếu cần
+    interactive_pause: bool = True,           # Tạm dừng nếu chưa đăng nhập hoặc dính captcha
+    user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,  # Lưu cookie/session giữa các lần chạy
 ) -> tuple[list[dict[str, Any]], str]:
-    """Chạy Playwright Sync API để thu thập comment TikTok."""
+    """Chạy Playwright Sync API tốc độ cao để thu thập comment TikTok."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1411,20 +1606,18 @@ def _collect_comments_sync(
             "Chưa cài đặt `playwright`. Hãy chạy: pip install playwright"
         ) from exc
 
+    _ensure_windows_proactor_loop()
     collected: dict[str, dict[str, Any]] = {}
     resolved_url = url
     add_rows = _make_comment_adder(collected)
 
     with sync_playwright() as p:
-        launch_kwargs: dict[str, Any] = {"headless": headless}
-        if browser_channel:
-            launch_kwargs["channel"] = browser_channel
-        browser = p.chromium.launch(**launch_kwargs)
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 860},
-            locale="vi-VN",
+        context, page, _ = _open_persistent_browser_context(
+            p,
+            browser_channel=browser_channel,
+            headless=headless,
+            user_data_dir=user_data_dir,
         )
-        page = context.new_page()
 
         def handle_response(response: Any) -> None:
             resp_url = response.url
@@ -1454,14 +1647,20 @@ def _collect_comments_sync(
 
         print(f"Đang mở trình duyệt tới: {url}")
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3.5)
+        time.sleep(2.5)
+        _dismiss_tiktok_login_modal(page)
         resolved_url = page.url
 
-        if interactive_pause and not headless:
-            print("\n[Tạm dừng] Trên cửa sổ trình duyệt vừa mở:")
-            print("  1. Đóng popup đăng nhập (hoặc đăng nhập nếu TikTok yêu cầu).")
-            print("  2. Mở phần bình luận (nếu chưa hiện) hoặc hoàn tất xác minh (nếu có).")
+        # Chỉ tạm dừng tương tác nếu profile chưa đăng nhập hoặc bị dính captcha
+        logged_in = _is_logged_in_tiktok(context)
+        blocked = _has_blocking_captcha_or_login(page)
+        if interactive_pause and not headless and (not logged_in or blocked):
+            print("\n[Tạm dừng] Trên cửa sổ trình duyệt vừa mở (hệ thống tự lưu cookie cho các lần sau):")
+            print("  1. Đăng nhập tài khoản TikTok (chỉ cần làm 1 lần duy nhất) hoặc đóng popup.")
+            print("  2. Hoàn tất xác minh Captcha (nếu có) và mở phần bình luận.")
             input("Khi khu vực bình luận đã sẵn sàng, nhấn Enter tại đây để thu thập...")
+        elif logged_in:
+            print("[Tối ưu] Đã nhận diện phiên đăng nhập TikTok lưu sẵn, bỏ qua bước chờ thủ công.")
 
         resolved_url = page.url
         _scroll_and_collect_comments_on_page(
@@ -1476,7 +1675,7 @@ def _collect_comments_sync(
             max_replies_per_comment=max_replies_per_comment,
         )
 
-        browser.close()
+        context.close()
 
     rows = list(collected.values())[:max_comments]
     return rows, resolved_url
@@ -1486,14 +1685,15 @@ def crawl_tiktok_comments(
     url: str,
     output_csv: str | Path | None = None,
     data_dir: str | Path = "data",
-    max_comments: int = 200,
-    max_scrolls: int = 40,
-    scroll_pause_sec: float = 3.0,
+    max_comments: int = 500,
+    max_scrolls: int = 30,
+    scroll_pause_sec: float = 1.2,
     include_replies: bool = True,
-    max_replies_per_comment: int | None = None,
+    max_replies_per_comment: int | None = 3,
     browser_channel: str | None = "msedge",
     headless: bool = False,
     interactive_pause: bool = True,
+    user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,
 ) -> tuple[list[dict[str, Any]], str]:
     """Thu thập bình luận TikTok và lưu ra data/<post_id>/raw_comments.csv (utf-8-sig)."""
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -1508,6 +1708,7 @@ def crawl_tiktok_comments(
             browser_channel,
             headless,
             interactive_pause,
+            user_data_dir,
         ).result()
 
     post_id = extract_post_id(resolved_url)
@@ -1523,6 +1724,36 @@ def crawl_tiktok_comments(
 def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
     """Chuẩn hóa DataFrame bình luận và giữ lại các cột metadata quan trọng."""
     out = df.copy()
+    if "reply_id" in out.columns:
+        if "comment_id" not in out.columns:
+            out["comment_id"] = ""
+        if "is_reply" not in out.columns:
+            out["is_reply"] = False
+
+        reply_ids = out["reply_id"].fillna("").astype(str).str.strip()
+        out["comment_id"] = out["comment_id"].fillna("").astype(str)
+        out["is_reply"] = out["is_reply"].map(_parse_bool)
+        has_parent_ids = "parent_comment_id" in out.columns
+        if not has_parent_ids:
+            out["parent_comment_id"] = ""
+
+        current_parent_id = ""
+        for index in out.index:
+            reply_id = reply_ids.at[index]
+            is_reply = bool(reply_id) or _parse_bool(out.at[index, "is_reply"])
+            if reply_id:
+                out.at[index, "comment_id"] = reply_id
+            if is_reply:
+                out.at[index, "is_reply"] = True
+                if not has_parent_ids:
+                    out.at[index, "parent_comment_id"] = current_parent_id
+            else:
+                if not has_parent_ids:
+                    out.at[index, "parent_comment_id"] = ""
+                current_parent_id = _clean_id(out.at[index, "comment_id"])
+
+        out = out.drop(columns=["reply_id"])
+
     out["comment"] = out[comment_col].fillna("").astype(str).str.strip()
     out = out[out["comment"] != ""].reset_index(drop=True)
 
@@ -1531,7 +1762,6 @@ def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
         "is_reply": False,
         "parent_comment_id": "",
         "reply_to_comment_id": "",
-        "reply_to_username": "",
         "username": "",
         "nickname": "",
         "likes": 0,
@@ -1549,16 +1779,16 @@ def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
         else:
             out[col] = out[col].fillna("").astype(str)
 
-    ordered = list(_COMMENT_CSV_COLUMNS)
+    ordered = list(_NORMALIZED_COMMENT_COLUMNS)
     extra_cols = [c for c in out.columns if c not in ordered and c != comment_col]
     return out[ordered + extra_cols]
 
 
 _TABULAR_ID_DTYPES: dict[str, Any] = {
     "comment_id": str,
+    "reply_id": str,
     "parent_comment_id": str,
     "reply_to_comment_id": str,
-    "reply_to_username": str,
     "username": str,
     "nickname": str,
 }
@@ -1610,7 +1840,6 @@ def load_comments_dataframe(
         if df.empty:
             return _normalize_comments_df(pd.DataFrame(columns=["comment"]), "comment")
 
-        # Hỗ trợ file output có tiêu đề 2 dòng dạng "<col>\n(chú thích)"
         df.columns = [str(c).split("\n", 1)[0].strip() for c in df.columns]
         col = _select_comment_column(list(df.columns), text_column=text_column, source_path=path)
         return _normalize_comments_df(df, col)
