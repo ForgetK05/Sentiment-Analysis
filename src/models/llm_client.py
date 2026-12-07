@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import requests
 
@@ -11,6 +11,14 @@ DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "gemma4-e2b-opt"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+)
 
 _API_KEY_PLACEHOLDERS = {
     "your_google_ai_studio_api_key_here",
@@ -18,10 +26,13 @@ _API_KEY_PLACEHOLDERS = {
     "your_api_key_here",
 }
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_FALLBACKABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+_DOTENV_MANAGED_KEYS: set[str] = set()
 
 
-def _parse_env_file_fallback(path: Path, override: bool = False) -> None:
-    """Đọc file .env tối giản khi môi trường chưa cài python-dotenv."""
+def _parse_env_file_dict(path: Path) -> dict[str, str]:
+    """Đọc tệp .env tối giản khi môi trường chưa cài python-dotenv."""
+    parsed: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -35,15 +46,30 @@ def _parse_env_file_fallback(path: Path, override: bool = False) -> None:
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
             val = val[1:-1]
-        if override or key not in os.environ:
-            os.environ[key] = val
+        parsed[key] = val
+    return parsed
+
+
+def _read_env_file_dict(path: Path) -> dict[str, str]:
+    """Đọc toàn bộ cặp key=value từ tệp .env."""
+    try:
+        from dotenv import dotenv_values
+
+        raw_map = dotenv_values(path, encoding="utf-8")
+        return {
+            str(k).strip(): str(v)
+            for k, v in raw_map.items()
+            if k and v is not None
+        }
+    except ImportError:
+        return _parse_env_file_dict(path)
 
 
 def load_project_env(
     env_path: str | Path | None = None,
     override: bool = False,
 ) -> Path | None:
-    """Tìm và nạp biến môi trường từ tệp .env (nếu có)."""
+    """Tìm và nạp/cập nhật biến môi trường từ tệp .env (hỗ trợ hot-reload trong Jupyter)."""
     candidates: list[Path] = []
     if env_path is not None and str(env_path).strip():
         candidates.append(Path(env_path))
@@ -59,12 +85,15 @@ def load_project_env(
         seen.add(resolved)
         if not resolved.is_file():
             continue
-        try:
-            from dotenv import load_dotenv
-
-            load_dotenv(resolved, override=override)
-        except ImportError:
-            _parse_env_file_fallback(resolved, override=override)
+        env_map = _read_env_file_dict(resolved)
+        for stale_key in list(_DOTENV_MANAGED_KEYS):
+            if stale_key not in env_map:
+                os.environ.pop(stale_key, None)
+                _DOTENV_MANAGED_KEYS.discard(stale_key)
+        for key, val in env_map.items():
+            if override or key not in os.environ or key in _DOTENV_MANAGED_KEYS:
+                os.environ[key] = val
+                _DOTENV_MANAGED_KEYS.add(key)
         return resolved
     return None
 
@@ -135,6 +164,7 @@ class LLMClient:
         timeout: int = 180,
         max_retries: int = 4,
         env_path: str | Path | None = None,
+        gemini_fallback_models: Sequence[str] | None = None,
     ) -> None:
         self.env_path = env_path
         load_project_env(env_path=env_path, override=False)
@@ -160,6 +190,15 @@ class LLMClient:
             or (os.getenv("GEMINI_MODEL") or "").strip()
             or DEFAULT_GEMINI_MODEL
         )
+        if gemini_fallback_models is not None:
+            raw_fallbacks = [str(m).strip() for m in gemini_fallback_models if str(m).strip()]
+        else:
+            env_fallbacks = (os.getenv("GEMINI_FALLBACK_MODELS") or "").strip()
+            if env_fallbacks:
+                raw_fallbacks = [m.strip() for m in env_fallbacks.split(",") if m.strip()]
+            else:
+                raw_fallbacks = list(DEFAULT_GEMINI_FALLBACK_MODELS)
+        self.gemini_fallback_models: list[str] = raw_fallbacks
 
         self._explicit_api_key = _clean_api_key(gemini_api_key)
         self.temperature = float(temperature)
@@ -167,6 +206,47 @@ class LLMClient:
         self.repeat_penalty = float(repeat_penalty)
         self.timeout = max(5, int(timeout))
         self.max_retries = max(0, int(max_retries))
+
+    def _candidate_gemini_models(self) -> list[str]:
+        """Trả về danh sách model Gemini không trùng lặp, ưu tiên model cấu hình rồi đến fallback."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for raw in [self.gemini_model, *self.gemini_fallback_models]:
+            model_id = (raw or "").strip().removeprefix("models/")
+            if model_id and model_id not in seen:
+                seen.add(model_id)
+                candidates.append(model_id)
+        return candidates
+
+    def _list_available_gemini_flash_models(
+        self,
+        key: str,
+        timeout: float = 5.0,
+        limit: int = 5,
+    ) -> list[str]:
+        """Lấy nhanh danh sách model Flash hỗ trợ generateContent trên API key (best-effort)."""
+        try:
+            resp = requests.get(
+                f"{DEFAULT_GEMINI_API_BASE}/models",
+                headers={"x-goog-api-key": key},
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                return []
+            models_data = resp.json().get("models") or []
+            flash_models: list[str] = []
+            for entry in models_data:
+                if not isinstance(entry, dict):
+                    continue
+                methods = entry.get("supportedGenerationMethods") or []
+                name = str(entry.get("name") or "").removeprefix("models/").strip()
+                if "generateContent" in methods and "flash" in name.lower() and name:
+                    flash_models.append(name)
+                    if len(flash_models) >= limit:
+                        break
+            return flash_models
+        except Exception:
+            return []
 
     @property
     def model_name(self) -> str:
@@ -252,37 +332,53 @@ class LLMClient:
                 "Chưa cấu hình GEMINI_API_KEY trong tệp .env (hoặc biến môi trường).",
             )
 
-        model_id = self.gemini_model.removeprefix("models/")
-        url = f"{DEFAULT_GEMINI_API_BASE}/models/{model_id}"
-        try:
-            resp = requests.get(
-                url,
-                headers={"x-goog-api-key": key},
-                timeout=timeout,
-            )
-        except requests.exceptions.RequestException as exc:
+        candidates = self._candidate_gemini_models()
+        primary_id = candidates[0] if candidates else DEFAULT_GEMINI_MODEL
+        last_404_msg = ""
+
+        for idx, model_id in enumerate(candidates):
+            url = f"{DEFAULT_GEMINI_API_BASE}/models/{model_id}"
+            try:
+                resp = requests.get(
+                    url,
+                    headers={"x-goog-api-key": key},
+                    timeout=timeout,
+                )
+            except requests.exceptions.RequestException as exc:
+                return (
+                    False,
+                    f"Không kết nối được tới Google Gemini API ({exc}).",
+                )
+
+            if resp.status_code == 200:
+                if idx > 0:
+                    print(
+                        f"[Auto AI — Fallback] Model '{primary_id}' không tồn tại (HTTP 404) "
+                        f"-> tự động chuyển sang '{model_id}'."
+                    )
+                    self.gemini_model = model_id
+                return (True, "OK")
+            if resp.status_code in {400, 401, 403}:
+                return (
+                    False,
+                    f"Google Gemini API từ chối xác thực (HTTP {resp.status_code}). "
+                    "Vui lòng kiểm tra lại GEMINI_API_KEY trong tệp .env.",
+                )
+            if resp.status_code == 404:
+                last_404_msg = f"Không tìm thấy model '{model_id}' trên Google Gemini API (HTTP 404)."
+                continue
             return (
                 False,
-                f"Không kết nối được tới Google Gemini API ({exc}).",
+                f"Google Gemini API trả về HTTP {resp.status_code}: {resp.text[:200]}",
             )
 
-        if resp.status_code == 200:
-            return (True, "OK")
-        if resp.status_code in {400, 401, 403}:
+        suggestions = self._list_available_gemini_flash_models(key=key, timeout=min(timeout, 5.0))
+        if suggestions:
             return (
                 False,
-                f"Google Gemini API từ chối xác thực (HTTP {resp.status_code}). "
-                "Vui lòng kiểm tra lại GEMINI_API_KEY trong tệp .env.",
+                f"{last_404_msg} Các model Flash khả dụng hiện tại: {', '.join(suggestions)}.",
             )
-        if resp.status_code == 404:
-            return (
-                False,
-                f"Không tìm thấy model '{model_id}' trên Google Gemini API (HTTP 404).",
-            )
-        return (
-            False,
-            f"Google Gemini API trả về HTTP {resp.status_code}: {resp.text[:200]}",
-        )
+        return (False, last_404_msg or "Không tìm thấy model Gemini hợp lệ.")
 
     def chat_json_text(
         self,
@@ -427,71 +523,105 @@ class LLMClient:
                 "Chưa cấu hình GEMINI_API_KEY trong tệp .env (hoặc biến môi trường)."
             )
 
-        model_id = self.gemini_model.removeprefix("models/")
-        url = f"{DEFAULT_GEMINI_API_BASE}/models/{model_id}:generateContent"
+        candidates = self._candidate_gemini_models()
+        initial_model_id = candidates[0] if candidates else DEFAULT_GEMINI_MODEL
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": key,
         }
-        payload = self._build_gemini_payload(
-            messages=messages,
-            schema=schema,
-            model_name=model_id,
-            temperature=self.temperature,
-            think=think,
-        )
 
-        last_exc: Exception | None = None
+        attempt_errors: list[str] = []
         resp: requests.Response | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.timeout,
-                )
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    time.sleep(min(30, 2**attempt))
-                    continue
-                raise ConnectionError(
-                    f"Không kết nối được tới Google Gemini API ({exc})."
-                ) from exc
+        selected_model_id = initial_model_id
 
-            if resp.status_code == 200:
+        for cand_idx, model_id in enumerate(candidates):
+            url = f"{DEFAULT_GEMINI_API_BASE}/models/{model_id}:generateContent"
+            payload = self._build_gemini_payload(
+                messages=messages,
+                schema=schema,
+                model_name=model_id,
+                temperature=self.temperature,
+                think=think,
+            )
+            max_model_retries = min(self.max_retries, 2 if cand_idx == 0 else 1)
+            model_fail_reason = ""
+            can_fallback = False
+
+            for attempt in range(max_model_retries + 1):
+                try:
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.timeout,
+                    )
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                    model_fail_reason = str(exc)
+                    if attempt < max_model_retries:
+                        time.sleep(min(8.0, float(2**attempt)))
+                        continue
+                    can_fallback = True
+                    resp = None
+                    break
+
+                if resp.status_code == 200:
+                    selected_model_id = model_id
+                    break
+
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_model_retries:
+                    retry_after = resp.headers.get("Retry-After", "").strip()
+                    delay = min(8.0, float(2**attempt))
+                    if retry_after:
+                        try:
+                            delay = min(8.0, max(1.0, float(retry_after)))
+                        except ValueError:
+                            pass
+                    time.sleep(delay)
+                    continue
+
+                detail = resp.text[:300] if resp.text else f"HTTP {resp.status_code}"
+                if resp.status_code in _FALLBACKABLE_STATUS_CODES:
+                    model_fail_reason = f"HTTP {resp.status_code}: {detail}"
+                    can_fallback = True
+                    resp = None
+                    break
+
+                raise RuntimeError(
+                    f"Google Gemini API trả về lỗi HTTP {resp.status_code} "
+                    f"với model `{model_id}`: {detail}"
+                )
+
+            if resp is not None and resp.status_code == 200:
+                if selected_model_id != initial_model_id:
+                    self.gemini_model = selected_model_id
                 break
 
-            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
-                retry_after = resp.headers.get("Retry-After", "").strip()
-                delay = min(30.0, float(2**attempt))
-                if retry_after:
-                    try:
-                        delay = min(30.0, max(1.0, float(retry_after)))
-                    except ValueError:
-                        pass
-                time.sleep(delay)
+            if can_fallback:
+                attempt_errors.append(f"{model_id} ({model_fail_reason})")
+                if cand_idx + 1 < len(candidates):
+                    next_model = candidates[cand_idx + 1]
+                    short_reason = (model_fail_reason or "error").splitlines()[0][:120]
+                    print(
+                        f"[Auto AI — Fallback] Model '{model_id}' quá tải/lỗi ({short_reason}) "
+                        f"-> tự động chuyển sang '{next_model}'..."
+                    )
                 continue
 
-            detail = resp.text[:400] if resp.text else f"HTTP {resp.status_code}"
+        if resp is None or resp.status_code != 200:
+            tried_summary = " | ".join(attempt_errors) if attempt_errors else initial_model_id
             raise RuntimeError(
-                f"Google Gemini API trả về lỗi HTTP {resp.status_code} "
-                f"với model `{model_id}`: {detail}"
+                f"Tất cả model Google Gemini đều thất bại ({tried_summary})."
             )
-
-        if resp is None:
-            raise RuntimeError(f"Không nhận được phản hồi từ Google Gemini API ({last_exc}).")
 
         data = resp.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
+        candidates_out = data.get("candidates") or []
+        if not candidates_out:
             feedback = data.get("promptFeedback") or {}
             raise RuntimeError(
-                f"Google Gemini API không trả về candidates cho model `{model_id}`: {feedback}"
+                f"Google Gemini API không trả về candidates cho model `{selected_model_id}`: {feedback}"
             )
 
-        content = candidates[0].get("content") or {}
+        content = candidates_out[0].get("content") or {}
         parts = content.get("parts") or []
         text_chunks = [
             str(part.get("text", ""))
@@ -500,7 +630,7 @@ class LLMClient:
         ]
         result = "".join(text_chunks).strip()
         if not result:
-            finish_reason = candidates[0].get("finishReason", "UNKNOWN")
+            finish_reason = candidates_out[0].get("finishReason", "UNKNOWN")
             raise RuntimeError(
                 f"Google Gemini API trả về nội dung rỗng (finishReason={finish_reason})."
             )
