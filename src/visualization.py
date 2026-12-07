@@ -129,23 +129,48 @@ def _draw_polarity_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
     x_idx = [0, 1, 2]
     if gemma_row:
         g_vals = [int(gemma_row["pos_count"]), int(gemma_row["neu_count"]), int(gemma_row["neg_count"])]
+        gemma_total = int(gemma_row.get("total_comments", 0) or sum(g_vals))
         w = 0.36
-        b1 = ax.bar([x - w / 2 for x in x_idx], sys_vals, width=w, label="Hệ thống", color="#3498db")
-        b2 = ax.bar([x + w / 2 for x in x_idx], g_vals, width=w, label=ai_ref_label, color="#e67e22")
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=2, frameon=False, fontsize=8.5)
-        max_v = max(sys_vals + g_vals + [1])
-        for bar in list(b1) + list(b2):
-            h_v = int(bar.get_height())
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                h_v + max_v * 0.02,
-                f"{h_v}",
-                ha="center",
-                va="bottom",
-                fontsize=8.5,
+        if 0 < gemma_total < total_valid:
+            sys_pcts = [v * 100.0 / total_valid for v in sys_vals]
+            g_pcts = [v * 100.0 / gemma_total for v in g_vals]
+            b1 = ax.bar([x - w / 2 for x in x_idx], sys_pcts, width=w, label="Hệ thống", color="#3498db")
+            b2 = ax.bar([x + w / 2 for x in x_idx], g_pcts, width=w, label=ai_ref_label, color="#e67e22")
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=2, frameon=False, fontsize=8.5)
+            max_p = max(sys_pcts + g_pcts + [1.0])
+            for bar, pct, cnt in zip(list(b1) + list(b2), sys_pcts + g_pcts, sys_vals + g_vals):
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    pct + max_p * 0.02,
+                    f"{pct:.1f}%\n({cnt})",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8.0,
+                )
+            ax.set_ylim(0, max_p * 1.26 + 4)
+            ax.set_ylabel("Tỷ lệ (%)")
+            ax.set_title(
+                f"Sắc thái Polarity (%): Hệ thống (n={total_valid}) vs {ai_ref_label} (n={gemma_total})",
+                pad=22,
             )
-        ax.set_ylim(0, max_v * 1.2 + 2)
-        ax.set_title(f"Sắc thái Polarity: Hệ thống vs {ai_ref_label}", pad=22)
+        else:
+            b1 = ax.bar([x - w / 2 for x in x_idx], sys_vals, width=w, label="Hệ thống", color="#3498db")
+            b2 = ax.bar([x + w / 2 for x in x_idx], g_vals, width=w, label=ai_ref_label, color="#e67e22")
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=2, frameon=False, fontsize=8.5)
+            max_v = max(sys_vals + g_vals + [1])
+            for bar in list(b1) + list(b2):
+                h_v = int(bar.get_height())
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    h_v + max_v * 0.02,
+                    f"{h_v}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8.5,
+                )
+            ax.set_ylim(0, max_v * 1.2 + 2)
+            ax.set_ylabel("Số bình luận")
+            ax.set_title(f"Sắc thái Polarity: Hệ thống vs {ai_ref_label}", pad=22)
     else:
         colors = ["#2ecc71", "#95a5a6", "#e74c3c"]
         bars = ax.bar(x_idx, sys_vals, color=colors)
@@ -162,11 +187,11 @@ def _draw_polarity_panel(ax: plt.Axes, report: dict[str, Any]) -> None:
                 fontsize=8.5,
             )
         ax.set_ylim(0, max_v * 1.24 + 2)
+        ax.set_ylabel("Số bình luận")
         ax.set_title(f"Phân bố Sắc thái ({summary.get('overall_tendency', '')})")
 
     ax.set_xticks(x_idx)
     ax.set_xticklabels(pol_labels)
-    ax.set_ylabel("Số bình luận")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
 
 

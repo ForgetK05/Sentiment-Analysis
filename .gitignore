@@ -3,6 +3,7 @@ __pycache__/
 *$py.class
 .ipynb_checkpoints/
 .vscode/
+.browser_profile/
 .env
 .env.local
 AI_Local/*/ollama_models/

@@ -1,6 +1,6 @@
 # Hệ thống Phân tích Cảm xúc TikTok Song ngữ (Tiếng Việt & Tiếng Anh)
 
-Hệ thống **Sentiment Analysis** kết hợp AI **Gemma 4 E2B** giúp đọc ngữ cảnh video/ảnh ở **Đầu vào** (tùy chọn) và thẩm định kết quả thực tế **Đầu ra** (tùy chọn); toàn bộ lõi phân tích ở giữa dùng **NLP (`underthesea`) + 5 họ Classical Machine Learning v3** (mặc định chạy **5 đại diện cho 5 họ + Smart Meta-Ensemble** để gọn và nhanh, hoặc bật `--full-models` để chạy đủ 10+1 mô hình: `LinearSVC`/`NBSVM`/`RBF-SVM`, `NB`/`CNB`, `LR`/`Ridge`/`SGD`, `RF`/`HistGB`) + **Deep Learning chuyên biệt (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`)** cho cả **Tiếng Việt** và **Tiếng Anh**, hỗ trợ chạy linh hoạt qua `--engine hybrid` (mặc định) hoặc `--engine classical` (thuần Classical ML, không nạp PyTorch/Transformers).
+Hệ thống **Sentiment Analysis** kết hợp AI **Gemma 4 E2B** (ưu tiên Ollama cục bộ, tự động dự phòng Google Gemini API qua `.env`) giúp đọc ngữ cảnh video/ảnh ở **Đầu vào** (tùy chọn) và **đối chiếu & so sánh độc lập** kết quả **Đầu ra** (tùy chọn — giữ nguyên kết quả thực tế Giai đoạn 3); toàn bộ lõi phân tích ở giữa dùng **NLP (`underthesea`) + 5 họ Classical Machine Learning v3** (mặc định chạy **5 đại diện cho 5 họ + Smart Meta-Ensemble** để gọn và nhanh, hoặc bật `--full-models` để chạy đủ 10+1 mô hình: `LinearSVC`/`NBSVM`/`RBF-SVM`, `NB`/`CNB`, `LR`/`Ridge`/`SGD`, `RF`/`HistGB`) + **Deep Learning chuyên biệt (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`)** với tổ hợp **Confidence-Weighted Ensemble** (`_branch_weight`, chuẩn hóa xác suất trước 4 luật ngữ cảnh/cảm xúc) cho cả **Tiếng Việt** và **Tiếng Anh**, hỗ trợ chạy linh hoạt qua `--engine hybrid` (mặc định) hoặc `--engine classical` (thuần Classical ML, không nạp PyTorch/Transformers).
 
 ## Cấu trúc thư mục
 
@@ -22,20 +22,20 @@ Sentiment-Analysis/
 ├── models/classical_ml/             # Cache mô hình Classical ML (v3) tách riêng vi/ và en/
 ├── src/
 │   ├── __init__.py
-│   ├── ingestion/                   # Chuẩn bị dữ liệu: Tải video/ảnh Photo Mode (HTTP + Edge), crawl comment + reply, đọc dữ liệu
+│   ├── ingestion/                   # Chuẩn bị dữ liệu: Tải video/ảnh Photo Mode (HTTP + Edge), crawl comment + reply (profile lưu phiên .browser_profile/tiktok_edge, tự đóng modal đăng nhập, cuộn early-exit; mặc định 500 comment, 3 reply/comment)
 │   │   └── tiktok_collector.py
 │   ├── preprocessing/               # Giai đoạn 2: Lọc nhiễu bảo vệ thực thể video, nhận diện VI/EN, underthesea & TF-IDF ngữ cảnh
 │   │   └── text_cleaner.py
 │   ├── models/                      # Các mô hình AI, Classical ML v3 & Deep Learning
 │   │   ├── media_context.py         # Chuẩn bị ngữ cảnh (Giai đoạn 1): Gemma 4 E2B + Whisper -> lưu/nạp data/<post_id>/media_context.json
 │   │   ├── classical_ml.py          # Classical ML v3 (Word+Char TF-IDF + 15 Social Features; 3 biến thể SVM, NB/CNB, LR/Ridge/SGD, RF/HistGB + Smart Meta-Ensemble) + Bilingual Lexicon + CLI benchmark
-│   │   ├── sentiment_engine.py      # Hỗ trợ 2 chế độ: Hybrid (ML v3 + ViSoBERT/PhoBERT/RoBERTa) hoặc Classical thuần (--engine classical) + Context Alignment
-│   │   └── gemma_auditor.py         # Giai đoạn 4 (mặc định tắt): Gemma 4 E2B thẩm định ca mỉa mai sâu & so sánh mô hình
-│   ├── visualization.py             # Vẽ 2 dashboard 2x2: dashboard_overview.png (tổng quan) & dashboard_models.png (5 họ mô hình, F1, tốc độ, Top Features)
+│   │   ├── sentiment_engine.py      # Dual-mode Hybrid/Classical: Confidence-Weighted Ensemble (_branch_weight), chuẩn hóa xác suất trước 4 luật ngữ cảnh/cảm xúc, compute_polarity_score() tách dải NEG<=-0.16 | NEU in [-0.14,0.14] | POS>=0.16
+│   │   └── gemma_auditor.py         # Giai đoạn 4 (mặc định tắt): AI đối chiếu & so sánh độc lập (không thay đổi kết quả GĐ 3)
+│   ├── visualization.py             # Vẽ 2 dashboard 2x2: tự động chuyển sang biểu đồ tỷ lệ (%) khi AI Audit chấm tập con (0 < gemma_total < total_valid)
 │   ├── report_html.py               # Sinh báo cáo HTML tương tác tự chứa report.html (Live Pipeline Funnel, 5 họ ML, Ma trận đồng thuận, Comment X-Ray)
-│   └── pipeline.py                  # Điều phối End-to-End: data/<post_id>/ -> Giai đoạn 2 & 3 -> outputs/<run_name>/ (8 tệp)
+│   └── pipeline.py                  # Điều phối End-to-End: chọn mẫu đối chiếu thông minh (_select_smart_audit_indices, mặc định audit_scope="uncertain"), deduplicate_stats=True, xuất 8 tệp
 ├── main.ipynb                       # Notebook chạy trọn gói (Link TikTok hoặc Thư mục đã chuẩn bị sẵn; Giai đoạn 4 mặc định tắt)
-└── requirements.txt
+└── requirements.txt                 # Thư viện Python (gồm hf_xet>=1.8.0 tăng tốc tải mô hình HuggingFace; .browser_profile/ được bỏ qua trong .gitignore)
 ```
 
 ## Tài liệu chi tiết
@@ -50,20 +50,25 @@ Sentiment-Analysis/
    cd E:\A\Sentiment-Analysis\AI_Local\gemma4-e2b
    docker compose up -d
    ```
-2. Mở [main.ipynb](main.ipynb), chọn nguồn đầu vào (**`1. Link TikTok`** để chuẩn bị dữ liệu vào `data/<post_id>/`, hoặc **`2. Thư mục đã chuẩn bị sẵn`** `data/<post_id>/` — tự nạp lại `media_context.json`), thiết lập `FULL_MODELS` (`False` mặc định: 5 đại diện + Ensemble; `True`: đủ 10+1 mô hình) rồi chọn ngay trong hộp thoại tương tác:
+2. Mở [main.ipynb](main.ipynb), chọn nguồn đầu vào (**`1. Link TikTok`** để chuẩn bị dữ liệu vào `data/<post_id>/`, hoặc **`2. Thư mục đã chuẩn bị sẵn`** `data/<post_id>/` — tự nạp lại `media_context.json`), thiết lập `FULL_MODELS` (`False` mặc định: 5 đại diện + Ensemble; `True`: đủ 10+1 mô hình) cùng các mặc định thu thập/thống kê (`MAX_COMMENTS = 500`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`) rồi chọn ngay trong hộp thoại tương tác:
    - **Giai đoạn 3:** `1` (**ML truyền thống** — Classical ML v3 + Lexicon, 0% Deep Learning) hoặc `2` (**Hybrid hiện tại** — ML v3 + Deep Learning).
-   - **Giai đoạn 4:** `y/N` (chọn có chạy **Gemma 4 E2B** thẩm định mỉa mai sâu hay không, và phạm vi `1. Chỉ ca khó (uncertain)` / `2. Toàn bộ (all)` — notebook hỏi cho cả Nguồn 1 và Nguồn 2).
+   - **Giai đoạn 4:** `y/N` (chọn có chạy **AI đối chiếu & so sánh độc lập** — giữ nguyên kết quả GĐ 3 — hay không, và phạm vi `1. Lọc thông minh (uncertain, mặc định)` / `2. Toàn bộ (all)` — notebook hỏi cho cả Nguồn 1 và Nguồn 2).
    - Sau khi chạy xong, mở trực tiếp `outputs/<run_name>/report.html` bằng trình duyệt (hoặc bấm link ngay dưới Cell 2) để xem luồng pipeline, bảng so sánh 5 họ mô hình và Comment X-Ray.
 3. Hoặc chạy bằng CLI:
-   - **Từ Link TikTok (Giai đoạn 4 mặc định tắt; thêm `--ai-audit` nếu muốn bật):**
+   - **Từ Link TikTok (mặc định lưu phiên Edge tại `.browser_profile/tiktok_edge`, crawl tối đa 500 comment, 3 reply/comment, loại trùng lặp khi thống kê; Giai đoạn 4 mặc định tắt):**
      ```powershell
      python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890"
+     ```
+   - **Tùy chỉnh profile Edge hoặc chạy ẩn danh tạm khi crawl (`--browser-profile` / `--no-browser-profile`):**
+     ```powershell
+     python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --no-browser-profile
+     python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --browser-profile ".browser_profile/custom_edge"
      ```
    - **Chỉ chuẩn bị dữ liệu vào `data/<post_id>/` (tải media, crawl comments & lưu `media_context.json` rồi dừng):**
      ```powershell
      python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --prepare-only
      ```
-   - **Từ thư mục đã chuẩn bị sẵn ở Giai đoạn 3 chế độ 2 — Hybrid mặc định (`--engine 2` hoặc `--engine hybrid`):**
+   - **Từ thư mục đã chuẩn bị sẵn ở Giai đoạn 3 chế độ 2 — Hybrid mặc định (`--engine 2` hoặc `--engine hybrid`; thêm `--include-duplicates` nếu muốn tính cả comment lặp vào tỷ lệ `%`):**
      ```powershell
      python -m src.pipeline --input-dir "data/7707163951179549973" --engine 2
      ```
@@ -75,7 +80,7 @@ Sentiment-Analysis/
      ```powershell
      python -m src.models.classical_ml --lang vi en --retrain
      ```
-   - **Chạy kèm thẩm định AI Giai đoạn 4 (`--ai-audit`; thêm `--audit-scope uncertain` để chỉ chấm các ca khó):**
+   - **Chạy kèm đối chiếu AI Giai đoạn 4 (`--ai-audit`; mặc định `--audit-scope uncertain` lọc thông minh các ca bất đồng/mỉa mai/top like, hoặc đổi sang `--audit-scope all` để chấm toàn bộ):**
      ```powershell
      python -m src.pipeline --input-dir "data/7707163951179549973" --ai-audit --audit-scope uncertain
      ```

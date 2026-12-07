@@ -1,7 +1,7 @@
 # Tài liệu Giải thích Chi tiết Cấu trúc, Cách hoạt động & Từ điển Dữ liệu Dự án
 
 > **Đối tượng dự án:** Hệ thống Phân tích Cảm xúc Bình luận TikTok Song ngữ (`vi` / `en`) Đa phương thức (`e:\A\Sentiment-Analysis`).
-> **Nguyên tắc kiến trúc cốt lõi:** Chỉ dùng mô hình AI tạo sinh (**Gemma 4 E2B**) tại **Đầu vào** (đọc ngữ cảnh video/ảnh) và **Đầu ra** (tùy chọn thẩm định thực tế & tổng kết); toàn bộ phần lõi ở giữa chạy trên CPU với **NLP (`underthesea`) + 5 họ Classical ML v3** (mặc định chạy **5 đại diện cho 5 họ + Smart Meta-Ensemble** để gọn và nhanh, hoặc `--full-models` cho đủ 10+1: `LinearSVC`/`NBSVM`/`RBF-SVM`, `NB`/`CNB`, `LR`/`Ridge`/`SGD`, `RF`/`HistGB`) + **Luật từ điển + Deep Learning (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`)**, hỗ trợ chuyển nhanh qua `--engine hybrid | classical`.
+> **Nguyên tắc kiến trúc cốt lõi:** Chỉ dùng mô hình AI tạo sinh (**Gemma 4 E2B** / fallback Gemini API) tại **Đầu vào** (đọc ngữ cảnh video/ảnh) và **Đầu ra** (tùy chọn **đối chiếu & so sánh độc lập**, giữ nguyên kết quả thực tế Giai đoạn 3); toàn bộ phần lõi ở giữa chạy trên CPU với **NLP (`underthesea`) + 5 họ Classical ML v3** (mặc định chạy **5 đại diện cho 5 họ + Smart Meta-Ensemble** để gọn và nhanh, hoặc `--full-models` cho đủ 10+1: `LinearSVC`/`NBSVM`/`RBF-SVM`, `NB`/`CNB`, `LR`/`Ridge`/`SGD`, `RF`/`HistGB`) + **Luật từ điển + Deep Learning (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`)** qua **Confidence-Weighted Ensemble**, hỗ trợ chuyển nhanh qua `--engine hybrid | classical`.
 
 ---
 
@@ -59,7 +59,7 @@ e:\A\Sentiment-Analysis\
 │   ├── __init__.py                       # Xuất biểu tượng (Lazy Export) cho toàn gói src (36 biểu tượng)
 │   ├── ingestion/
 │   │   ├── __init__.py
-│   │   └── tiktok_collector.py           # Chuẩn bị dữ liệu: Tải video/ảnh & crawl bình luận TikTok
+│   │   └── tiktok_collector.py           # Chuẩn bị dữ liệu: Tải video/ảnh & crawl bình luận TikTok (persistent Edge profile .browser_profile/tiktok_edge, tự đóng modal đăng nhập, smart scroll early-exit; mặc định 500 comment, 3 reply/comment)
 │   ├── preprocessing/
 │   │   ├── __init__.py
 │   │   └── text_cleaner.py               # Giai đoạn 2: Lọc nhiễu bảo vệ thực thể video, nhận diện VI/EN, underthesea, TF-IDF ngữ cảnh
@@ -67,14 +67,14 @@ e:\A\Sentiment-Analysis\
 │   │   ├── __init__.py
 │   │   ├── media_context.py              # Giai đoạn 1: OpenCV + PyAV/Whisper + Gemma 4 E2B -> lưu/nạp media_context.json
 │   │   ├── classical_ml.py               # Giai đoạn 3A: FeatureUnion (Word+Char TF-IDF + 15 Social Features), 5 họ ML (5 đại diện mặc định hoặc full 10+1) + Smart Meta-Ensemble & timing từng model
-│   │   ├── sentiment_engine.py           # Giai đoạn 3B: Dual-mode Hybrid (ML v3 + PhoBERT/ViSoBERT/RoBERTa) hoặc Classical thuần (--engine classical) + Context Alignment
-│   │   └── gemma_auditor.py              # Giai đoạn 4 (mặc định tắt): Gemma 4 E2B thẩm định ca mỉa mai sâu & so sánh mô hình (model_key, tier, timing riêng)
-│   ├── visualization.py                  # Vẽ dashboard_overview.png, dashboard_models.png (và plot_sentiment_dashboard tương thích ngược)
+│   │   ├── sentiment_engine.py           # Giai đoạn 3B: Dual-mode Hybrid/Classical, Confidence-Weighted Ensemble (_branch_weight), chuẩn hóa xác suất trước 4 luật hậu xử lý, compute_polarity_score() tách dải
+│   │   └── gemma_auditor.py              # Giai đoạn 4 (mặc định tắt): AI đối chiếu & so sánh độc lập (không làm thay đổi kết quả GĐ 3)
+│   ├── visualization.py                  # Vẽ dashboard_overview.png (tự chuyển tỷ lệ % khi AI Audit chấm tập con), dashboard_models.png & plot_sentiment_dashboard
 │   ├── report_html.py                    # Sinh báo cáo HTML tương tác tự chứa report.html (Pipeline Funnel, 5 họ ML, Agreement Heatmap, Comment X-Ray)
-│   └── pipeline.py                       # Điều phối End-to-End, ghi pipeline_stages & giao diện dòng lệnh CLI
+│   └── pipeline.py                       # Điều phối End-to-End (_select_smart_audit_indices, mặc định audit_scope="uncertain", deduplicate_stats=True, --browser-profile/--no-browser-profile, --include-duplicates)
 │
 ├── main.ipynb                            # Notebook 6 ô chạy 1-click từ link TikTok
-├── requirements.txt                      # Danh sách thư viện Python yêu cầu
+├── requirements.txt                      # Danh sách thư viện Python yêu cầu (bao gồm hf_xet>=1.8.0 tăng tốc tải mô hình HuggingFace)
 ├── README.md                             # Hướng dẫn cài đặt và sử dụng nhanh
 └── Bao_Cao_Du_An_Sentiment_Analysis.docx # Báo cáo đồ án chuẩn học thuật Word (.docx)
 ```
@@ -147,8 +147,8 @@ flowchart TD
     G1C -.->|"Đọc từ media_context.json"| HYB
     G1C -.->|"Truyền JSON Ngữ cảnh 11 trường"| G4A
 
-    subgraph S4 ["Giai đoạn 4: AI Đầu ra — Thẩm định ca mỉa mai sâu (Mặc định TẮT RUN_AI_AUDIT=False)"]
-        G4A["GemmaAuditor.audit_comments()<br/>Gemma 4 E2B chấm độc lập theo lô 8 câu + ngữ cảnh"] --> G4B["build_model_comparison()<br/>Agreement %, Macro-F1, Cohen's Kappa + model_key & tier"]
+    subgraph S4 ["Giai đoạn 4: AI Đầu ra — Đối chiếu & So sánh độc lập (Mặc định TẮT RUN_AI_AUDIT=False, giữ nguyên kết quả GĐ 3)"]
+        G4A["GemmaAuditor.audit_comments()<br/>_select_smart_audit_indices() mặc định uncertain hoặc all"] --> G4B["build_model_comparison()<br/>Agreement %, Macro-F1, Cohen's Kappa + model_key & tier"]
         G4B --> G4C["generate_overall_verdict()<br/>Nhận định độ chính xác, điểm mạnh và điểm yếu"]
     end
 
@@ -206,10 +206,12 @@ Lấy đúng 1 bình luận thật từ lần chạy video `7709458511838612744`
 | `_resolve_short_url(url)`                   | Hàm nội bộ               | Gửi HTTP HEAD/GET cho các link rút gọn như `vt.tiktok.com` / `vm.tiktok.com` để lấy đường dẫn đầy đủ chứa `@username/video/<id>`.                                                                                                                                                                                                                       |
 | `_build_ytdlp_options(outtmpl, has_ffmpeg)` | Hàm nội bộ               | Nếu `shutil.which("ffmpeg")` có FFmpeg, cho phép `yt-dlp` tải và ghép luồng tốt nhất (`bv*+ba/b`); nếu máy **không có FFmpeg**, ép chọn luồng MP4 ghép sẵn (`b[ext=mp4]/best[ext=mp4]/b`).                                                                                                                                                            |
 | `download_tiktok_media(url, data_dir)`      | Hàm chính                 | Giải quyết short link, tạo thư mục `data/<post_id>/`, chạy `yt-dlp` tải `video.mp4`. Nếu là bài đăng trượt ảnh (Photo Mode), chạy tải 2 tầng: Tầng 1 HTTP JSON, Tầng 2 dự phòng Microsoft Edge (`/api/item/detail/` + DOM), lưu thành `slide_01.jpg`, ... vào `data/<post_id>/images/`.                                                                       |
-| `collect_tiktok_post(...)`                  | Hàm chuẩn bị dữ liệu       | Điều phối tải media + thu thập comment (mặc định `include_replies=True`, `max_replies_per_comment=None`): nếu Photo Mode cần fallback sang Edge thì gộp tải ảnh + crawl comment trong **cùng 1 cửa sổ Edge**.                                                                                                                                       |
+| `collect_tiktok_post(...)`                  | Hàm chuẩn bị dữ liệu       | Điều phối tải media + thu thập comment (mặc định `max_comments=500`, `include_replies=True`, `max_replies_per_comment=3`, `user_data_dir=DEFAULT_BROWSER_PROFILE_DIR`): nếu Photo Mode cần fallback sang Edge thì gộp tải ảnh + crawl comment trong **cùng 1 cửa sổ Edge**.                                                                                                                                       |
+| `_open_persistent_browser_context(...)` & `_windows_proactor_loop_context()` | Hàm nội bộ | Lưu phiên/cookie đăng nhập tại `.browser_profile/tiktok_edge` (được bỏ qua qua `.browser_profile/` trong `.gitignore`; truyền `user_data_dir=None` / `--no-browser-profile` để dùng phiên tạm không lưu cookie). Khởi tạo an toàn ProactorEventLoop trên Windows theo context manager và tự khôi phục policy gốc khi thoát. |
+| `_dismiss_tiktok_login_modal(page)` & `_scroll_and_collect_comments_on_page(...)` | Hàm nội bộ | Tự động đóng popup/modal đăng nhập che màn hình nếu gặp và cuộn trang theo cơ chế **early-exit smart scroll** (thoát sớm ngay khi API trả dữ liệu mới, theo dõi stall để dừng đúng lúc). |
 | `_expand_visible_replies(...)`              | Hàm nội bộ               | Tự động bấm nút *"Xem X câu trả lời / Xem thêm / View replies"* trên DOM (bỏ qua nút *"Ẩn / Hide / Trả lời / Reply"*), có theo dõi stall theo từng thread để không lặp vô hạn.                                                                                                                                                                         |
 | `_parse_comment_items(payload)`             | Hàm nội bộ               | Đọc JSON từ `/api/comment/list/` (gồm cả `reply_comment` preview) và `/api/comment/list/reply/` để bóc `comment_id`, `is_reply`, `parent_comment_id`, `reply_to_comment_id`, `reply_to_username`, `likes`, `reply_count`, `created_at`.                                                                                                              |
-| `crawl_tiktok_comments(...)`                | Hàm chính                 | Mở Microsoft Edge thật (`channel="msedge"`), tạm dừng xử lý popup/CAPTCHA nếu bật, cuộn + mở rộng reply tới khi đủ `max_comments`, ghi ra `data/<post_id>/raw_comments.csv` (12 cột).                                                                                                                                                               |
+| `crawl_tiktok_comments(...)`                | Hàm chính                 | Mở Microsoft Edge thật (`channel="msedge"`, dùng `DEFAULT_BROWSER_PROFILE_DIR` nếu bật persistent profile), tạm dừng xử lý popup/CAPTCHA nếu bật, cuộn + mở rộng reply tới khi đủ `max_comments` (mặc định `500`, `max_replies_per_comment=3`), ghi ra `data/<post_id>/raw_comments.csv` (12 cột).                                                                                                                                                               |
 | `load_comments_dataframe(source)`           | Hàm tiện ích             | Đọc `.csv` hoặc `.json` (hỗ trợ cả tiêu đề 2 dòng xuất từ pipeline và ép kiểu `str` cho các cột ID 19 chữ số), chuẩn hóa cột `"comment"` cùng đầy đủ metadata.                                                                                                                                                 |
 
 ### 3.3. `src/models/media_context.py` — Giai đoạn 1: AI Đầu vào (Gemma 4 E2B + Whisper)
@@ -256,30 +258,31 @@ Lấy đúng 1 bình luận thật từ lần chạy video `7709458511838612744`
 | :--- | :--- |
 | `AnalyzedComment` (`dataclass`) | Lưu toàn bộ metadata, tiền xử lý, kết quả chính (`polarity_*`, `emotion_*`), ngữ cảnh video (`is_on_topic`, `context_relevance`, `matched_video_terms`, `context_alignment`), nhãn dự đoán riêng của các mô hình Classical ML v3 + Lexicon, Deep Learning (`pred_phobert`, `pred_visobert`, `pred_roberta`), và Emotion ML. |
 | `CommentAnalyzer(engine_mode="hybrid" \| "classical", full_models=False)` | - **Chế độ `hybrid` (mặc định):** Kết hợp Transformer (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `PhoBERT-Emotion`, `DistilRoBERTa-Emotion`) với `ML Meta-Ensemble v3` và `Lexicon`. Khi `full_models=False`, bỏ qua không chạy thừa nhánh `ML Emotion` (vì kết quả cảm xúc dùng DL).<br>- **Chế độ `classical`:** Bỏ qua hoàn toàn `torch`/`transformers` (0% Deep Learning), dùng trực tiếp **`0.85 * ML_Ensemble + 0.15 * Lexicon`** cho Polarity và **`ML_Emotion_Ensemble`** cho Emotion; bổ sung `_has_strong_emotion_cue()` để chuyển bình luận `en` có `polarity_label == "NEU"` và `emotion_confidence < 0.72` (không có cue cảm xúc mạnh) về `"Other"` nhằm giảm gán nhầm sang `Anger`. |
-| Trọng số `Ensemble` (`_ensemble_formula_info()`) | - **Hybrid (`vi`):** `0.40 * PhoBERT + 0.20 * ViSoBERT + 0.25 * ML_Ensemble_VI + 0.15 * Lexicon_VI`<br>- **Hybrid (`en`):** `0.60 * Twitter-RoBERTa + 0.25 * ML_Ensemble_EN + 0.15 * Lexicon_EN`<br>- **Classical (`vi` & `en`):** `0.85 * ML_Ensemble + 0.15 * Lexicon` |
-| `compute_polarity_score(...)` | Quy đổi xác suất cuối thành điểm liên tục `[-1.0, +1.0]` nhất quán với `polarity_label` (`NEG` trong `[-1.0, -0.21]`, `POS` trong `[+0.21, +1.0]`, `NEU` trong `[-0.19, +0.19]`), có cộng `nudge` cảm xúc. |
-| Đồng bộ `Emotion–Polarity` & `needs_audit` | Nếu `emotion_label ∈ {Anger, Disgust, Fear}` (`conf >= 0.55`) VÀ `Lexicon(NEG) >= 0.50` → cộng `+0.25` vào `NEG`, nhân `0.65` vào `POS` rồi chuẩn hóa. Đánh dấu `needs_audit = True` nếu mô hình chính bất đồng (`ViSoBERT != PhoBERT` ở Hybrid, hoặc bất đồng giữa `ML_Ensemble` và `LR`/`SVM`/`NBSVM`), `polarity_confidence < 0.65`, hoặc `has_sarcasm_signal == True`. |
-| `CommentAnalyzer.summarize(...)` | Tổng hợp thống kê toàn bài (`engine_mode`, `full_models`, `ensemble_formula`, `language_counts`, `polarity_*`, `emotion_*`, `avg_polarity_score`, `avg_confidence`, `overall_tendency`, `on_topic_summary`, `top_examples`, `model_timings_sec`). Dùng `_compact_benchmark_metrics()` để rút gọn `classical_ml_benchmark` (loại bỏ `confusion_matrix` và `per_class`, chỉ giữ điểm tổng hợp, `top_features["polarity"]` top 8 và đường dẫn `benchmark_file`). |
+| Trọng số **Confidence-Weighted Ensemble** (`_branch_weight` + `_ensemble_formula_info()`) | Nhân trọng số cơ sở của từng nhánh với hệ số sắc nét `clamp(0.55 + margin, 0.35, 1.35)` rồi **chuẩn hóa tổng xác suất về `1.0` trước khi chạy 4 luật hậu xử lý**:<br>- **Hybrid (`vi`):** `0.40 × PhoBERT + 0.20 × ViSoBERT + 0.25 × ML_Ensemble_VI + 0.15 × Lexicon_VI`<br>- **Hybrid (`en`):** `0.60 × Twitter-RoBERTa + 0.25 × ML_Ensemble_EN + 0.15 × Lexicon_EN`<br>- **Classical (`vi` & `en`):** `0.85 × ML_Ensemble + 0.15 × Lexicon` |
+| 4 luật hậu xử lý ngữ cảnh & cảm xúc (sau chuẩn hóa) | 1) **Bảo vệ thực thể & lời khen xúc động** (`_extract_protected_media_terms` giữ thực thể `>= 3` ký tự và viết hoa toàn bộ `>= 2` ký tự như `AI`, `MC`; tăng `POS` khi không mỉa mai/phản bác); 2) **Trêu vui có emoji cười** (`_PLAYFUL_LAUGH_PATTERN`) giảm phạt `NEG` giả (mạnh hơn trên video hài); 3) **Phản bác/mỉa mai có kiểm tra phủ định** (`_has_active_pattern(..., _DISAGREEMENT_CUE_PATTERN)`) kéo các ca mỉa mai nhận nhầm `POS` về `NEG`; 4) **Nhất quán Emotion–Polarity** (`Anger`/`Disgust`/`Fear`, `emo_conf >= 0.60`, `lex_NEG >= 0.55`). |
+| `compute_polarity_score(...)` | Quy đổi xác suất cuối thành điểm liên tục `[-1.0, +1.0]` với các dải **không chồng lấn** khớp `polarity_label`: **`NEG` $\le -0.16$** (`[-1.0, -0.16]`), **`NEU` $\in [-0.14, +0.14]$**, **`POS` $\ge +0.16$** (`[+0.16, +1.0]`). |
+| `needs_audit` & `CommentAnalyzer.summarize(...)` | Đánh dấu `needs_audit = True` khi mô hình bất đồng (`ViSoBERT != PhoBERT` hoặc `SVM != NBSVM` / `LR != SVM`), `polarity_confidence < 0.65`, `has_sarcasm_signal`, hoặc `extra_needs_audit`. `summarize()` tổng hợp thống kê toàn bài (mặc định `deduplicate_stats=True` loại trùng lặp khỏi tỷ lệ `%`) và dùng `_compact_benchmark_metrics()` giữ `report.json` gọn nhẹ. |
 
-### 3.7. `src/models/gemma_auditor.py` — Giai đoạn 4: AI Đầu ra (Thẩm định & Đối chiếu)
+### 3.7. `src/models/gemma_auditor.py` — Giai đoạn 4: AI Đầu ra (Đối chiếu & So sánh độc lập)
 
-- **`GemmaAuditItem` (`dataclass`, 9 trường):** Chứa kết quả thẩm định độc lập của Gemma cho từng bình luận (`comment_index`, `gemma_audited`, `gemma_polarity`, `gemma_emotion`, `gemma_emotion_vi`, `gemma_is_sarcasm`, `gemma_agrees_polarity`, `gemma_agrees_emotion`, `gemma_reason`).
-- **`_format_video_context(media_result)`:** Đóng gói ngữ cảnh video từ Giai đoạn 1 thành văn bản ngắn gọn đưa vào đầu mỗi batch gửi Gemma chấm bình luận.
-- **`GemmaAuditor.audit_comments(...)`:** Chia bình luận hợp lệ (toàn bộ `all` hoặc chỉ `uncertain`, có thể giới hạn `audit_limit`) thành từng lô `chunk_size = 8`, gọi `/api/chat` (`temperature=0.1`, ép `BATCH_AUDIT_SCHEMA`), chuẩn hóa mỉa mai qua `_normalize_gemma_polarity()`.
-- **`build_model_comparison(analyzed, audits, timings, full_models=False)`:** Gắn `model_key` và `tier` (`base` | `ensemble` | `system` | `reference`), lấy **`inference_time_sec` đo riêng từng mô hình** từ `timings["ml_model_timings_sec"]` / `ml_emo_model_timings_sec`. Khi `full_models=False` (mặc định): xuất **5 đại diện của 5 họ ML + `Classical ML Meta-Ensemble` + `Bilingual Lexicon + Rules` + (DL nếu Hybrid) + `Hệ thống chính`**, và nhánh Emotion gồm 3 đại diện + `ML Emotion Meta-Ensemble` + Hệ thống chính (ở `classical`, tổng **13 dòng** chưa bật Audit) hoặc chỉ DL Emotion (ở `hybrid`). Khi `full_models=True`: xuất đủ **10+1 Polarity** và **6+1 Emotion** (tổng **21 dòng** ở `classical`, **22–24 dòng** ở `hybrid` khi chưa bật Audit). Nếu có Gemma Audit, tính thêm `Agreement (%)`, `Macro-F1` và `Cohen's Kappa`.
-- **`GemmaAuditor.generate_overall_verdict(...)`:** Gửi bảng tổng hợp đối chiếu để Gemma 4 E2B sinh JSON theo `VERDICT_SCHEMA` gồm `accuracy_verdict`, `best_model`, `strengths`, `weaknesses`, và `summary_vi`.
+- **Nguyên tắc độc lập:** Giai đoạn 4 **không làm thay đổi kết quả thực tế của Giai đoạn 3** (`polarity_*`, `emotion_*`), chỉ đóng vai trò kênh đối chiếu độc lập để tính độ đồng thuận và đánh giá tổng kết. Khi chạy `audit_scope="uncertain"` (mặc định), `SentimentPipeline` dùng `_select_smart_audit_indices()` để chọn lọc thông minh các ca có rủi ro cao (ưu tiên `needs_audit`, `has_sarcasm_signal`, độ tự tin thấp, mức liên quan ngữ cảnh cao và bình luận nhiều lượt thích).
+- **`GemmaAuditItem` (`dataclass`, 9 trường):** Chứa kết quả đối chiếu độc lập của AI cho từng bình luận (`comment_index`, `gemma_audited`, `gemma_polarity`, `gemma_emotion`, `gemma_emotion_vi`, `gemma_is_sarcasm`, `gemma_agrees_polarity`, `gemma_agrees_emotion`, `gemma_reason`).
+- **`_format_video_context(media_result)`:** Đóng gói ngữ cảnh video từ Giai đoạn 1 thành văn bản ngắn gọn đưa vào đầu mỗi batch gửi AI chấm bình luận.
+- **`GemmaAuditor.audit_comments(...)`:** Chia bình luận được chọn (`uncertain` qua `_select_smart_audit_indices` hoặc `all`, có thể giới hạn `audit_limit`) thành từng lô `chunk_size = 8`, gọi Ollama cục bộ (hoặc tự động fallback sang Gemini API nếu Ollama tắt) với `temperature=0.1`, ép `BATCH_AUDIT_SCHEMA`, chuẩn hóa mỉa mai qua `_normalize_gemma_polarity()`.
+- **`build_model_comparison(analyzed, audits, timings, full_models=False)`:** Gắn `model_key` và `tier` (`base` | `ensemble` | `system` | `reference`), lấy **`inference_time_sec` đo riêng từng mô hình** từ `timings["ml_model_timings_sec"]` / `ml_emo_model_timings_sec`. Khi `full_models=False` (mặc định): xuất **5 đại diện của 5 họ ML + `Classical ML Meta-Ensemble` + `Bilingual Lexicon + Rules` + (DL nếu Hybrid) + `Hệ thống chính`**, và nhánh Emotion gồm 3 đại diện + `ML Emotion Meta-Ensemble` + Hệ thống chính (ở `classical`, tổng **13 dòng** chưa bật Audit) hoặc chỉ DL Emotion (ở `hybrid`). Khi `full_models=True`: xuất đủ **10+1 Polarity** và **6+1 Emotion** (tổng **21 dòng** ở `classical`, **22–24 dòng** ở `hybrid` khi chưa bật Audit). Nếu có AI Audit, tính thêm `Agreement (%)`, `Macro-F1` và `Cohen's Kappa` trên tập giao đã đối chiếu.
+- **`GemmaAuditor.generate_overall_verdict(...)`:** Gửi bảng tổng hợp đối chiếu để AI sinh JSON theo `VERDICT_SCHEMA` gồm `accuracy_verdict`, `best_model`, `strengths`, `weaknesses`, và `summary_vi`.
 
 ### 3.8. `src/visualization.py`, `src/report_html.py` & `src/pipeline.py`
 
 - **`src/visualization.py`:** Tách thành 2 biểu đồ 2×2 chuyên biệt (kèm giữ `plot_sentiment_dashboard()` để tương thích ngược, đã sửa lỗi cắt số ở viền phải và legend che cột):
-  + **`plot_overview_dashboard(report, save_path)` (`dashboard_overview.png`):** Sắc thái Polarity (Hệ thống vs Gemma nếu có), 7 cung bậc cảm xúc (kèm SL & `%`), Bám sát nội dung video (`On-topic` vs `Off-topic`), và Top từ khóa TF-IDF (`POS` xanh ↔ `NEG` đỏ).
-  + **`plot_models_dashboard(report, save_path)` (`dashboard_models.png`):** Phân bố dự đoán (hoặc Agreement/F1 vs Gemma) nhóm theo `[Họ mô hình]` tách tầng Cơ sở / Ensemble bằng đường kẻ ngang, Benchmark Macro-F1 trên tập Test chuẩn (`vi`/`en`), Tốc độ suy luận riêng từng mô hình (`ms`/`s`), và Giải thích mô hình (Top Features `POS` ↔ `NEG`).
+  + **`plot_overview_dashboard(report, save_path)` (`dashboard_overview.png`):** Sắc thái Polarity (`_draw_polarity_panel`: hiển thị số lượng tuyệt đối khi không bật Audit hoặc khi Audit chạy đủ 100% tập hợp lệ `gemma_total >= total_valid`; **tự động chuyển sang cột đôi theo tỷ lệ `%` kèm `f"{pct:.1f}%\n({cnt})"` và tiêu đề ghi rõ `(n=...)`** khi AI Audit chỉ chạy trên tập con `0 < gemma_total < total_valid` như `audit_scope="uncertain"`), 7 cung bậc cảm xúc (kèm SL & `%`), Bám sát nội dung video (`On-topic` vs `Off-topic`), và Top từ khóa TF-IDF (`POS` xanh ↔ `NEG` đỏ).
+  + **`plot_models_dashboard(report, save_path)` (`dashboard_models.png`):** Phân bố dự đoán (hoặc Agreement/F1 vs AI tham chiếu) nhóm theo `[Họ mô hình]` tách tầng Cơ sở / Ensemble bằng đường kẻ ngang, Benchmark Macro-F1 trên tập Test chuẩn (`vi`/`en`), Tốc độ suy luận riêng từng mô hình (`ms`/`s`), và Giải thích mô hình (Top Features `POS` ↔ `NEG`).
 - **`src/report_html.py` (`generate_html_report()`):** Sinh báo cáo HTML tương tác 1 tệp tự chứa (**100% offline**, CSS + Vanilla JS inline) gồm 4 khu vực:
-  1. **Tổng quan & Ngữ cảnh Video** (KPI cards, chủ đề, thực thể, tóm tắt & kết luận Gemma).
+  1. **Tổng quan & Ngữ cảnh Video** (KPI cards, chủ đề, thực thể, tóm tắt & kết luận AI).
   2. **Cách Hệ thống Chạy (Live Pipeline Funnel)** hiển thị trạng thái & thời gian của `pipeline_stages` (`GĐ 0` → `GĐ 4`), chi tiết lọc nhiễu và công thức `ensemble_formula`.
   3. **Biểu diễn 5 Họ Mô hình & Giải thích** gồm thẻ giải thích từng họ, bảng so sánh theo tầng, **Ma trận đồng thuận (`_compute_agreement_matrix`)**, Top Features & Top từ khóa.
   4. **Comment X-Ray Explorer** nhúng dữ liệu JSON bình luận (phân trang 25 dòng, tìm kiếm & lọc nhanh `Ca khó`, `Mỉa mai`, `Mô hình bất đồng`, `Bám sát video`), bấm mở từng bình luận để xem quá trình tiền xử lý và phiếu bầu từng mô hình.
-- **`SentimentPipeline` (`src/pipeline.py`):** Điều phối khép kín theo `--engine hybrid | classical` và `--full-models` (cùng `--retrain-ml`), ghi lại `pipeline_stages` + `total_duration_sec`, in bảng `TIẾN TRÌNH 4 GIAI ĐOẠN`, xuất **8 tệp** ra `outputs/<run_name>/` (`report.html`, `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png`).
+- **`SentimentPipeline` (`src/pipeline.py`):** Điều phối khép kín theo `--engine hybrid | classical`, `--full-models`, `--retrain-ml`, `--browser-profile` / `--no-browser-profile`, `--deduplicate-stats` (mặc định) / `--include-duplicates`, và chọn mẫu đối chiếu thông minh `_select_smart_audit_indices()` cho Giai đoạn 4 (`--audit-scope uncertain` mặc định). Ghi lại `pipeline_stages` + `total_duration_sec`, in bảng `TIẾN TRÌNH 4 GIAI ĐOẠN`, xuất **8 tệp** ra `outputs/<run_name>/` (`report.html`, `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png`).
 
 ---
 
@@ -370,33 +373,17 @@ Tệp `final_results.csv` chỉ chứa các **bình luận sạch hợp lệ thu
 #### Chi tiết công thức tính các cột chính trong `final_results.csv`
 
 1. **Cách tính `polarity_vi` (`Sắc thái`) và `polarity_confidence` (`Độ tự tin sắc thái %`):**
-   - **Bước 1 — Tổ hợp xác suất có trọng số (`Hybrid` hoặc `Classical`)** cho từng lớp $c \in \{\text{POS}, \text{NEG}, \text{NEU}\}$ tùy theo `--engine` và ngôn ngữ:
-     - **Chế độ `hybrid` — Nhánh Tiếng Việt (`language == "vi"`):**
-
-       $$
-       P_{\text{raw}}(c) = 0.40 \cdot P_{\text{PhoBERT}}(c) + 0.20 \cdot P_{\text{ViSoBERT}}(c) + 0.25 \cdot P_{\text{ML\_Ensemble\_VI}}(c) + 0.15 \cdot P_{\text{Lexicon\_VI}}(c)
-       $$
-
-       *(Trong đó `PhoBERT` và `ML_Ensemble_VI` chạy trên `segmented_text`, `ViSoBERT` chạy trên `cleaned_text`, `Lexicon_VI` kết hợp cả `segmented_text` và `cleaned_text`.)*
-     - **Chế độ `hybrid` — Nhánh Tiếng Anh (`language == "en"`):**
-
-       $$
-       P_{\text{raw}}(c) = 0.60 \cdot P_{\text{Twitter-RoBERTa}}(c) + 0.25 \cdot P_{\text{ML\_Ensemble\_EN}}(c) + 0.15 \cdot P_{\text{Lexicon\_EN}}(c)
-       $$
-
-     - **Chế độ `classical` (`vi` & `en` — 0% Deep Learning):**
-
-       $$
-       P_{\text{raw}}(c) = 0.85 \cdot P_{\text{ML\_Ensemble}}(c) + 0.15 \cdot P_{\text{Lexicon}}(c)
-       $$
-
-   - **Bước 2 — Cơ chế đồng bộ `Emotion–Polarity`:**
-     - Nếu `emotion_label` thuộc $\{\text{Anger}, \text{Disgust}, \text{Fear}\}$ **với** `emotion_confidence >= 0.55` **và** $P_{\text{Lexicon}}(\text{NEG}) \ge 0.50$:
-
-       $$
-       P_{\text{raw}}(\text{NEG}) \leftarrow P_{\text{raw}}(\text{NEG}) + 0.25, \qquad P_{\text{raw}}(\text{POS}) \leftarrow P_{\text{raw}}(\text{POS}) \times 0.65
-       $$
-
+   - **Bước 1 — Tổ hợp Confidence-Weighted Ensemble (`_branch_weight`) & chuẩn hóa tiền hậu xử lý:**
+     Mỗi nhánh mô hình $b$ được nhân trọng số hiệu dụng $w_b = w_{b,0} \cdot \text{clamp}(0.55 + \text{margin}_b,\; 0.35,\; 1.35)$ (với $\text{margin}_b = p_{(1)} - p_{(2)}$) cho từng lớp $c \in \{\text{POS}, \text{NEG}, \text{NEU}\}$:
+     - **Chế độ `hybrid` — Nhánh Tiếng Việt (`language == "vi"`):** trọng số cơ sở `(0.40 PhoBERT, 0.20 ViSoBERT, 0.25 ML_Ensemble_VI, 0.15 Lexicon_VI)`.
+     - **Chế độ `hybrid` — Nhánh Tiếng Anh (`language == "en"`):** trọng số cơ sở `(0.60 Twitter-RoBERTa, 0.25 ML_Ensemble_EN, 0.15 Lexicon_EN)`.
+     - **Chế độ `classical` (`vi` & `en` — 0% Deep Learning):** trọng số cơ sở `(0.85 ML_Ensemble, 0.15 Lexicon)`.
+     - Sau khi cộng theo $w_b$, phân phối `hybrid_probs` **được chuẩn hóa về tổng $1.0$ trước khi chạy Bước 2** (4 luật hậu xử lý) để mọi hệ số cộng/nhân tác động đồng đều giữa các nhánh.
+   - **Bước 2 — 4 luật hậu xử lý ngữ cảnh & cảm xúc (theo thứ tự):**
+     1. **Bảo vệ thực thể video & lời khen xúc động:** Nếu khớp `_EMPATHY_OR_PRAISE_PATTERN` và không có phản bác/xúc phạm nặng/mỉa mai → nhân `POS` với `1.30` (nếu trúng thực thể từ `_extract_protected_media_terms`, giữ từ $\ge 3$ ký tự và từ viết hoa toàn bộ $\ge 2$ ký tự) hoặc `1.25`, cộng `+0.10` vào `POS`, nhân `NEG` với `0.65`.
+     2. **Giảm phạt `NEG` giả cho bình luận trêu vui:** Nếu có emoji/cụm cười (`_PLAYFUL_LAUGH_PATTERN`) và không mỉa mai/phản bác/xúc phạm → giảm `NEG` (`×0.70` trên video hài, `×0.80` nếu `NEG < 0.72` ở video thường) và tăng nhẹ `POS`.
+     3. **Nắn ca phản bác/mỉa mai có kiểm tra phủ định:** Nếu `_has_active_pattern(cleaned_text, _DISAGREEMENT_CUE_PATTERN)` kích hoạt và `POS > NEG` → nhân `POS × 0.60`, `NEG × 1.25 + 0.12`.
+     4. **Nhất quán `Emotion–Polarity`:** Nếu không phải lời khen xúc động, `emotion_label ∈ {Anger, Disgust, Fear}` với `emotion_confidence >= 0.60` và $P_{\text{Lexicon}}(\text{NEG}) \ge 0.55$ → nhân `NEG × 1.25 + 0.08`, nhân `POS × 0.70`.
    - **Bước 3 — Chuẩn hóa tổng xác suất về $1.0$ và chọn nhãn cuối:**
 
      $$
@@ -571,23 +558,23 @@ Tệp `detailed_model_outputs.csv` giữ lại toàn bộ thông số kỹ thu�
      | `is_on_topic` và `NEU` và `polarity_confidence >= 0.70` | `"Thảo luận trung lập về chủ đề video"` | `False` |
 
 3. **Công thức `polarity_score` (`Điểm cực tính liên tục [-1.0, +1.0]` — `compute_polarity_score()`):**
-   - **Bước 1 — Tính độ hích cảm xúc (`nudge`):**
+   - **Bước 1 — Tính độ hích cảm xúc (`nudge`) & biên độ tự tin (`margin = p_(1) - p_(2)`):**
 
      $$
-     \text{nudge} = \begin{cases} -0.08 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Anger}, \text{Disgust}\} \land \text{emo\_conf} \ge 0.5 \\ -0.04 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Sadness}, \text{Fear}\} \land \text{emo\_conf} \ge 0.5 \\ +0.06 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} = \text{Enjoyment} \land \text{emo\_conf} \ge 0.5 \\ 0.0 & \text{trường hợp còn lại} \end{cases}
+     \text{nudge} = \begin{cases} -0.06 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Anger}, \text{Disgust}\} \land \text{emo\_conf} \ge 0.55 \\ -0.03 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Sadness}, \text{Fear}\} \land \text{emo\_conf} \ge 0.60 \\ +0.05 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} = \text{Enjoyment} \land \text{emo\_conf} \ge 0.55 \\ 0.0 & \text{trường hợp còn lại} \end{cases}
      $$
 
-   - **Bước 2 — Tính giá trị thô & khóa vùng nhất quán tuyệt đối với `polarity_label`:**
+   - **Bước 2 — Tính giá trị thô & khóa dải không chồng lấn khớp tuyệt đối với `polarity_label`:**
 
      $$
-     \text{raw} = \text{score\_POS} - \text{score\_NEG} + \text{nudge}
+     \text{raw} = (\text{score\_POS} - \text{score\_NEG}) \cdot (0.65 + 0.35 \cdot \text{margin}) + \text{nudge}
      $$
 
      $$
-     \text{polarity\_score} = \text{round}\!\left(\begin{cases} \text{clip}(\min(\text{raw},\; -0.21),\; -1.0,\; -0.21) & \text{nếu } \text{polarity\_label} = \text{NEG} \\ \text{clip}(\max(\text{raw},\; +0.21),\; +0.21,\; +1.0) & \text{nếu } \text{polarity\_label} = \text{POS} \\ \text{clip}(\text{raw} \cdot (1.0 - 0.5 \cdot \text{score\_NEU}),\; -0.19,\; +0.19) & \text{nếu } \text{polarity\_label} = \text{NEU} \end{cases},\; 4\right)
+     \text{polarity\_score} = \text{round}\!\left(\begin{cases} \text{clip}(\min(\text{raw},\; -0.16),\; -1.0,\; -0.16) & \text{nếu } \text{polarity\_label} = \text{NEG} \\ \text{clip}(\max(\text{raw},\; +0.16),\; +0.16,\; +1.0) & \text{nếu } \text{polarity\_label} = \text{POS} \\ \text{clip}(\text{raw} \cdot (1.0 - 0.6 \cdot \text{score\_NEU}),\; -0.14,\; +0.14) & \text{nếu } \text{polarity\_label} = \text{NEU} \end{cases},\; 4\right)
      $$
 
-     *(Đảm bảo bình luận `NEG` luôn `< 0`, `POS` luôn `> 0`, và `NEU` luôn nằm gọn gần `0` trong `[-0.19, +0.19]`.)*
+     *(Đảm bảo 3 dải điểm tách biệt hoàn toàn: `NEG <= -0.16`, `NEU in [-0.14, +0.14]`, và `POS >= +0.16`.)*
 
 4. **Cách tính của các mô hình đơn lẻ (`pred_nb` .. `pred_emo_sgd`):**
    - **10 mô hình Polarity & 6 mô hình Emotion Classical ML v3:**
@@ -697,7 +684,7 @@ Tệp này tổng hợp kết quả đối chiếu giữa các họ **Classical 
 Hệ thống tách phần trực quan tĩnh thành **2 tệp PNG** để tránh nhồi nhét và dễ thuyết trình *(hàm `plot_sentiment_dashboard()` vẫn được giữ lại để tương thích ngược)*:
 
 1. **`dashboard_overview.png` (`plot_overview_dashboard()` — Tổng quan Khán giả):**
-   - **Góc trên – trái (`Sắc thái Polarity`):** Cột đơn `POS / NEU / NEG` kèm số lượng & `%` (hoặc cột đôi so sánh trực tiếp **Hệ thống vs Gemma 4 E2B** khi bật AI Audit).
+   - **Góc trên – trái (`Sắc thái Polarity`):** Cột đơn `POS / NEU / NEG` kèm số lượng & `%` (nếu chưa bật Audit), cột đôi số lượng tuyệt đối khi AI Audit chấm đủ 100% tập hợp lệ (`gemma_total >= total_valid`), hoặc **tự động chuyển sang cột đôi theo tỷ lệ `%` kèm nhãn `pct%\n(cnt)` và `(n=...)`** khi AI Audit chỉ chạy trên tập con (`0 < gemma_total < total_valid`, vd `audit_scope="uncertain"`).
    - **Góc trên – phải (`Phân bố 7 cung bậc cảm xúc`):** Thanh ngang xếp giảm dần từ cảm xúc nhiều nhất đến ít nhất kèm số lượng & `%`.
    - **Góc dưới – trái (`Bám sát nội dung video`):** Cột đôi so sánh `POS / NEU / NEG` giữa nhóm **Bám sát video (`On-topic`)** và **Ngoài lề (`Off-topic`)** (tự chuyển sang phân bố ngôn ngữ `VI / EN` nếu không có ngữ cảnh video).
    - **Góc dưới – phải (`Từ khóa nổi bật theo sắc thái`):** Thanh đối xứng TF-IDF tách nhóm **Tích cực** (`+` màu xanh, bên phải) và **Tiêu cực** (`-` màu đỏ, bên trái), hoặc top `overall` nếu thiếu một nhóm.
@@ -730,13 +717,14 @@ Tệp `report.html` do `generate_html_report()` (`src/report_html.py`) sinh ra c
 | `force_reanalyze_media`            | `--reanalyze-media`                | `False`     | Đặt `True` nếu muốn buộc Gemma 4 + Whisper chạy lại ngay cả khi đã có `data/<post_id>/media_context.json`.                                                                     |
 | `prepare_only`                     | `--prepare-only`                   | `False`     | Đặt `True` nếu chỉ muốn chuẩn bị đủ dữ liệu vào `data/<post_id>/` rồi dừng trước Giai đoạn 2–3.                                                                                  |
 | `enable_audio`                     | `--no-audio`                       | `True`      | Bật/tắt bước giải mã âm thanh bằng PyAV + Whisper ở Giai đoạn 1.                                                                                                                 |
-| `run_ai_audit` | `--ai-audit` / `--no-ai-audit` / `--skip-audit` | `None` (notebook hỏi) / `False` (CLI) | Bật/tắt Giai đoạn 4 (dùng Gemma 4 E2B kiểm tra mỉa mai sâu & đối chiếu mô hình; kiểm tra sẵn sàng Ollama trước khi chạy). |
-| `audit_scope` | `--audit-scope` (`all` / `uncertain`) | `"all"` | Chọn thẩm định toàn bộ bình luận hợp lệ (`all`) hay chỉ các ca khó có cờ `needs_audit=True` (`uncertain`). |
-| `audit_limit` | `--audit-limit` | `None` | Giới hạn số lượng tối đa câu gửi Gemma 4 sau khi đã lọc theo `audit_scope` (`None` = chấm 100%). |
-| `max_comments` | `--max-comments` | `200` | Số lượng bình luận thô tối đa (bao gồm cả reply nếu bật) khi crawl trên trình duyệt Edge. |
+| `run_ai_audit` | `--ai-audit` / `--no-ai-audit` / `--skip-audit` | `None` (notebook hỏi) / `False` (CLI) | Bật/tắt Giai đoạn 4 (đối chiếu & so sánh độc lập, không làm thay đổi kết quả thực tế GĐ 3; kiểm tra sẵn sàng Ollama/Gemini API trước khi chạy). |
+| `audit_scope` | `--audit-scope` (`uncertain` / `all`) | `"uncertain"` | Chọn lọc thông minh theo bất đồng/mỉa mai/top like qua `_select_smart_audit_indices()` (`uncertain`, mặc định) hay chấm toàn bộ bình luận hợp lệ (`all`). |
+| `audit_limit` | `--audit-limit` | `None` | Giới hạn số lượng tối đa câu gửi AI sau khi đã lọc theo `audit_scope` (`None` = chấm 100%). |
+| `max_comments` | `--max-comments` | `500` | Số lượng bình luận thô tối đa (bao gồm cả reply nếu bật) khi crawl trên trình duyệt Edge (có thể tăng lên `2000` để crawl sâu). |
 | `include_replies` | `--no-replies` | `True` | Bật/tắt tự động bấm mở rộng và thu thập các bình luận trả lời (reply). |
-| `max_replies_per_comment` | `--max-replies-per-comment` | `None` | Giới hạn số reply tối đa cho mỗi bình luận chính (`None` = lấy hết cho tới khi chạm `max_comments`). |
-| `deduplicate_stats` | `--deduplicate-stats` | `False` | Đặt `True` nếu muốn loại bỏ các bình luận copy-paste lặp lại (`is_duplicate=True`) khỏi bảng tỷ lệ `%` tổng hợp. |
+| `max_replies_per_comment` | `--max-replies-per-comment` | `3` | Giới hạn số reply tối đa cho mỗi bình luận chính (`None` = không giới hạn cho tới khi chạm `max_comments`). |
+| `crawl_use_persistent_profile` & `crawl_user_data_dir` | `--browser-profile` / `--no-browser-profile` | `True` (`.browser_profile/tiktok_edge`) | Lưu cookie/phiên đăng nhập Edge tại `.browser_profile/tiktok_edge` (bỏ qua trong `.gitignore`); dùng `--no-browser-profile` hoặc `False` để chạy phiên tạm không lưu cookie. |
+| `deduplicate_stats` | `--deduplicate-stats` / `--include-duplicates` | `True` | Mặc định `True`: loại bỏ các bình luận copy-paste lặp lại (`is_duplicate=True`) khỏi bảng tỷ lệ `%` tổng hợp; truyền `--include-duplicates` (hoặc `False`) để tính cả bình luận lặp. |
 | `engine_mode` | `--engine` (`1`/`classical` hoặc `2`/`hybrid`) | `"hybrid"` *(notebook hỏi `1/2`)* | Chọn `1` / `classical` (ML truyền thống v3, 0% Deep Learning) hoặc `2` / `hybrid` (như hiện tại: ML v3 + Deep Learning VI/EN). |
 | `full_models` | `--full-models` | `False` | `False`: chỉ chạy 5 đại diện cho 5 họ ML + Ensemble (và bỏ qua ML Emotion ở `hybrid`). `True`: chạy và xuất đủ 10+1 Polarity và 6+1 Emotion. |
 | *(CLI only)*                       | `--retrain-ml`                     | `False`     | Huấn luyện lại cụm mô hình Classical ML v3 (VI & EN) trước khi chạy pipeline.                                                                                                    |

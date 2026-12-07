@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import time
 from collections import Counter
@@ -42,7 +43,6 @@ from src.report_html import generate_html_report
 from src.visualization import (
     plot_models_dashboard,
     plot_overview_dashboard,
-    plot_sentiment_dashboard,
 )
 
 
@@ -557,6 +557,40 @@ def normalize_engine_mode(value: str | int | None) -> str:
     )
 
 
+def _select_smart_audit_indices(
+    analyzed: Sequence[AnalyzedComment],
+    audit_limit: int | None = None,
+) -> list[int]:
+    """Chấm điểm mức độ bất đồng/rủi ro để chọn mẫu bình luận đưa qua AI đối chiếu độc lập."""
+    scored: list[tuple[int, int, int]] = []  # (-risk_score, -likes, idx)
+    for idx, item in enumerate(analyzed):
+        risk = 0
+        if getattr(item, "needs_audit", False):
+            risk += 4
+        if getattr(item, "has_sarcasm_signal", False):
+            risk += 4
+        if float(getattr(item, "polarity_confidence", 1.0)) < 0.68:
+            risk += 3
+        if float(getattr(item, "emotion_confidence", 1.0)) < 0.55:
+            risk += 2
+        if (
+            float(getattr(item, "context_relevance", 0.0)) >= 0.35
+            and str(getattr(item, "polarity_label", "")) != "NEU"
+        ):
+            risk += 3
+        likes = _safe_int(getattr(item, "likes", 0), 0)
+        if likes >= 20:
+            risk += 2
+        if risk > 0:
+            scored.append((-risk, -likes, idx))
+
+    scored.sort()
+    selected = [idx for _, _, idx in scored]
+    if audit_limit is not None and audit_limit > 0:
+        selected = selected[:audit_limit]
+    return sorted(selected)
+
+
 class SentimentPipeline:
     """Pipeline 4 giai đoạn: data/<post_id>/ (thu thập) -> outputs/<post_id>/ (kết quả sau xử lý)."""
 
@@ -622,7 +656,7 @@ class SentimentPipeline:
             json.dump(report, f, ensure_ascii=False, indent=2)
         exported["report_json"] = str(report_file)
 
-        # Chuẩn bị toàn bộ thuộc tính của từng comment sạch
+        # Chuẩn bị toàn bộ thuộc tính của từng comment sạch (giữ nguyên 100% kết quả thực tế từ Giai đoạn 3)
         audit_map = {g.comment_index: g for g in audits}
         clean_rows: list[dict[str, Any]] = []
         for idx, item in enumerate(analyzed):
@@ -697,19 +731,19 @@ class SentimentPipeline:
                 }
             )
 
-        # 2. final_results.csv (các thuộc tính phân tích hữu ích, sắp theo likes giảm dần)
+        # 2. final_results.csv
         final_csv = out_path / "final_results.csv"
         format_final_results_df(clean_rows).to_csv(final_csv, index=False, encoding="utf-8-sig")
         exported["final_results_csv"] = str(final_csv)
 
-        # 2b. detailed_model_outputs.csv (thuộc tính kỹ thuật, ngữ cảnh video, xác suất & dự đoán từng mô hình)
+        # 2b. detailed_model_outputs.csv
         detailed_csv = out_path / "detailed_model_outputs.csv"
         build_detailed_model_outputs_df(clean_rows).to_csv(
             detailed_csv, index=False, encoding="utf-8-sig"
         )
         exported["detailed_model_outputs_csv"] = str(detailed_csv)
 
-        # 3. filtered_noise.csv (TÁCH RIÊNG comment nhiễu / ngôn ngữ khác — tiêu đề song ngữ 2 dòng Anh–Việt, sắp theo lượt thích giảm dần)
+        # 3. filtered_noise.csv
         noise_csv = out_path / "filtered_noise.csv"
         raw_noise_items: list[dict[str, Any]] = []
         for idx, p in enumerate(preprocessed):
@@ -755,7 +789,7 @@ class SentimentPipeline:
         )
         exported["filtered_noise_csv"] = str(noise_csv)
 
-        # 4. model_comparison.csv (tiêu đề song ngữ 2 dòng Anh–Việt, số nguyên sạch & ký hiệu "—" cho ô không áp dụng)
+        # 4. model_comparison.csv
         comp_csv = out_path / "model_comparison.csv"
         comp_data = report.get("model_comparison") or {}
         has_gemma = _has_gemma_audit_rows(clean_rows)
@@ -840,20 +874,22 @@ class SentimentPipeline:
         unload_ollama_after_stage1: bool = True,
         run_ai_audit: bool = False,
         audit_limit: int | None = None,
-        audit_scope: str = "all",
+        audit_scope: str = "uncertain",
         engine_mode: str | int | None = None,
         full_models: bool | None = None,
-        max_comments: int = 200,
+        max_comments: int = 500,
         include_replies: bool = True,
-        max_replies_per_comment: int | None = None,
+        max_replies_per_comment: int | None = 3,
         crawl_headless: bool = False,
         crawl_interactive_pause: bool = True,
-        deduplicate_stats: bool = False,
+        crawl_user_data_dir: str | Path | None = None,
+        crawl_use_persistent_profile: bool = True,
+        deduplicate_stats: bool = True,
         data_dir: str | Path = "data",
         output_dir: str | Path | None = "outputs",
         show_progress: bool = True,
     ) -> dict[str, Any]:
-        """Chạy pipeline: Chuẩn bị dữ liệu vào data/<post_id>/ -> Giai đoạn 2 & 3 -> (Tùy chọn Giai đoạn 4) -> outputs/<post_id>/."""
+        """Chạy pipeline: Chuẩn bị dữ liệu -> GĐ 2 & 3 (kết quả thực tế) -> (Tùy chọn GĐ 4 đối chiếu độc lập)."""
         if not tiktok_url and input_dir is None:
             raise ValueError(
                 "Cần cung cấp `tiktok_url` hoặc `input_dir` (thư mục data/<post_id>/)."
@@ -893,20 +929,32 @@ class SentimentPipeline:
 
         tiktok_bundle: TikTokMediaBundle | None = None
 
-        # CHUẨN BỊ DỮ LIỆU: Toàn bộ dữ liệu thu thập thô & ngữ cảnh media được lưu vào data/<post_id>/
+        # CHUẨN BỊ DỮ LIỆU
         t_stage0 = time.perf_counter()
         if tiktok_url:
             print(f"[Chuẩn bị dữ liệu] Đang tải video/ảnh & metadata vào {data_root / run_name}...")
-            tiktok_bundle, crawled_csv = collect_tiktok_post(
-                url=tiktok_url,
-                data_dir=data_root,
-                collect_comments=(effective_comments is None),
-                max_comments=max_comments,
-                include_replies=include_replies,
-                max_replies_per_comment=max_replies_per_comment,
-                headless=crawl_headless,
-                interactive_pause=crawl_interactive_pause,
-            )
+            collect_kwargs: dict[str, Any] = {
+                "url": tiktok_url,
+                "data_dir": data_root,
+                "collect_comments": (effective_comments is None),
+                "max_comments": max_comments,
+                "include_replies": include_replies,
+                "max_replies_per_comment": max_replies_per_comment,
+                "headless": crawl_headless,
+                "interactive_pause": crawl_interactive_pause,
+            }
+            try:
+                supports_user_data_dir = (
+                    "user_data_dir" in inspect.signature(collect_tiktok_post).parameters
+                )
+            except (TypeError, ValueError):
+                supports_user_data_dir = False
+            if supports_user_data_dir:
+                if not crawl_use_persistent_profile:
+                    collect_kwargs["user_data_dir"] = None
+                elif crawl_user_data_dir is not None:
+                    collect_kwargs["user_data_dir"] = crawl_user_data_dir
+            tiktok_bundle, crawled_csv = collect_tiktok_post(**collect_kwargs)
             run_name = tiktok_bundle.post_id
             if output_dir is not None:
                 base_out = Path(output_dir)
@@ -958,7 +1006,7 @@ class SentimentPipeline:
 
         media_ai_label = getattr(self.media_analyzer, "display_name", "AI Media")
 
-        # GIAI ĐOẠN 1 (CHUẨN BỊ NGỮ CẢNH MEDIA -> LƯU / NẠP TỪ data/<post_id>/media_context.json)
+        # GIAI ĐOẠN 1 (NGỮ CẢNH MEDIA)
         t_stage1 = time.perf_counter()
         media_result: MediaAnalysisResult | None = None
         ran_stage1_inference = False
@@ -1042,7 +1090,7 @@ class SentimentPipeline:
                 "media_analysis": media_result.to_dict() if media_result else None,
             }
 
-        # GIAI ĐOẠN 2 & 3 (NLP + ML + DL SONG NGỮ VI/EN CÓ NGỮ CẢNH VIDEO)
+        # GIAI ĐOẠN 2 & 3 (KẾT QUẢ PHÂN TÍCH THỰC TẾ CỦA HỆ THỐNG)
         preprocessed: list[PreprocessedComment] = []
         metadata_rows: list[dict[str, Any]] = []
         analyzed: list[AnalyzedComment] = []
@@ -1146,12 +1194,12 @@ class SentimentPipeline:
                 }
             )
 
-        # GIAI ĐOẠN 4 (AI ĐẦU RA — TÙY CHỌN)
+        # GIAI ĐOẠN 4 (AI THẨM ĐỊNH & SO SÁNH ĐỘC LẬP — TẮT MẶC ĐỊNH; KHÔNG THAY ĐỔI KẾT QUẢ THỰC TẾ)
         audits: list[GemmaAuditItem] = []
         ai_verdict: dict[str, Any] | None = None
-        scope_norm = str(audit_scope or "all").strip().lower()
+        scope_norm = str(audit_scope or "uncertain").strip().lower()
         if scope_norm not in {"all", "uncertain"}:
-            scope_norm = "all"
+            scope_norm = "uncertain"
 
         active_audit_provider = getattr(self.ai_auditor, "active_provider", "local")
         audit_ai_label = getattr(self.ai_auditor, "display_name", "Gemma 4 E2B")
@@ -1165,6 +1213,7 @@ class SentimentPipeline:
             "display_name": audit_ai_label,
             "ready": None,
             "ollama_ready": None,
+            "selected_count": 0,
             "audited_count": 0,
             "total_comments": len(analyzed),
             "message": "",
@@ -1189,32 +1238,76 @@ class SentimentPipeline:
             else:
                 if audit_fallback:
                     print(f"[Giai đoạn 4 — Auto AI] {reason}")
-                print(
-                    f"[Giai đoạn 4] {audit_ai_label} đang thẩm định thực tế bình luận theo ngữ cảnh "
-                    f"(phạm vi: {scope_norm})..."
-                )
-                t_aud = time.perf_counter()
-                audits = self.ai_auditor.audit_comments(
-                    analyzed=analyzed,
-                    media_result=media_result,
-                    audit_limit=audit_limit,
-                    audit_scope=scope_norm,
-                    show_progress=show_progress,
-                )
-                timings["gemma_audit_sec"] = round(time.perf_counter() - t_aud, 3)
-                active_audit_provider = getattr(self.ai_auditor, "active_provider", active_audit_provider)
-                audit_ai_label = getattr(self.ai_auditor, "display_name", audit_ai_label)
-                audit_fallback = bool(getattr(getattr(self.ai_auditor, "llm_client", None), "fallback_used", False))
-                ai_audit_status["active_provider"] = active_audit_provider
-                ai_audit_status["fallback_used"] = audit_fallback
-                ai_audit_status["model"] = getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL)
-                ai_audit_status["display_name"] = audit_ai_label
-                audited_cnt = sum(1 for g in audits if g.gemma_audited)
-                ai_audit_status["audited_count"] = audited_cnt
-                ai_audit_status["message"] = (
-                    f"Đã thẩm định {audited_cnt}/{len(analyzed)} bình luận (phạm vi: {scope_norm})."
-                )
-                stage4_status = "completed"
+
+                if scope_norm == "uncertain":
+                    target_indices = _select_smart_audit_indices(analyzed, audit_limit=audit_limit)
+                else:
+                    target_indices = list(range(len(analyzed)))
+                    if audit_limit is not None and audit_limit > 0:
+                        target_indices = target_indices[:audit_limit]
+
+                # Khởi tạo mảng audits đủ len(analyzed) để khớp 1-1 với chỉ số analyzed khi so sánh ở build_model_comparison
+                audits = [
+                    GemmaAuditItem(
+                        comment_index=i,
+                        gemma_audited=False,
+                        gemma_polarity="",
+                        gemma_emotion="",
+                        gemma_emotion_vi="",
+                        gemma_is_sarcasm=False,
+                        gemma_agrees_polarity=None,
+                        gemma_agrees_emotion=None,
+                        gemma_reason="",
+                    )
+                    for i in range(len(analyzed))
+                ]
+
+                ai_audit_status["selected_count"] = len(target_indices)
+                if target_indices:
+                    target_subset = [analyzed[i] for i in target_indices]
+                    print(
+                        f"[Giai đoạn 4] {audit_ai_label} đang đối chiếu độc lập {len(target_subset)}/{len(analyzed)} "
+                        f"bình luận (phạm vi: {scope_norm}, chỉ so sánh — giữ nguyên kết quả GĐ 3)..."
+                    )
+                    t_aud = time.perf_counter()
+                    subset_audits = self.ai_auditor.audit_comments(
+                        analyzed=target_subset,
+                        media_result=media_result,
+                        audit_limit=None,
+                        audit_scope="all",
+                        show_progress=show_progress,
+                    )
+                    for local_idx, g_item in enumerate(subset_audits):
+                        orig_idx = target_indices[local_idx]
+                        g_item.comment_index = orig_idx
+                        audits[orig_idx] = g_item
+
+                    timings["gemma_audit_sec"] = round(time.perf_counter() - t_aud, 3)
+                    active_audit_provider = getattr(self.ai_auditor, "active_provider", active_audit_provider)
+                    audit_ai_label = getattr(self.ai_auditor, "display_name", audit_ai_label)
+                    audit_fallback = bool(getattr(getattr(self.ai_auditor, "llm_client", None), "fallback_used", False))
+                    ai_audit_status["active_provider"] = active_audit_provider
+                    ai_audit_status["fallback_used"] = audit_fallback
+                    ai_audit_status["model"] = getattr(self.ai_auditor, "model_name", DEFAULT_OLLAMA_MODEL)
+                    ai_audit_status["display_name"] = audit_ai_label
+                    audited_cnt = sum(1 for g in audits if g.gemma_audited)
+                    ai_audit_status["audited_count"] = audited_cnt
+                    if audited_cnt == 0:
+                        ai_audit_status["message"] = (
+                            f"Không thể đối chiếu bình luận nào trong {len(target_indices)} bình luận đã chọn "
+                            "(có thể do lỗi kết nối, hết thời gian chờ hoặc phản hồi AI không hợp lệ)."
+                        )
+                        stage4_status = "failed"
+                        print(f"[Cảnh báo Giai đoạn 4] {ai_audit_status['message']}")
+                    else:
+                        ai_audit_status["message"] = (
+                            f"Đã đối chiếu độc lập {audited_cnt}/{len(analyzed)} bình luận "
+                            f"(phạm vi: {scope_norm}, giữ nguyên kết quả thực tế GĐ 3)."
+                        )
+                        stage4_status = "completed"
+                else:
+                    ai_audit_status["message"] = "Không phát hiện bình luận rủi ro cao cần đối chiếu."
+                    stage4_status = "completed"
         elif analyzed and not run_ai_audit:
             ai_audit_status["message"] = (
                 "Đã tắt Giai đoạn 4 theo lựa chọn người dùng (run_ai_audit=False)."
@@ -1243,14 +1336,14 @@ class SentimentPipeline:
         pipeline_stages.append(
             {
                 "id": "GĐ 4",
-                "title": f"AI Thẩm định ({audit_ai_label})",
+                "title": f"AI Đối chiếu So sánh ({audit_ai_label})",
                 "status": stage4_status,
                 "duration_sec": stage4_dur if stage4_status != "skipped" else 0.0,
                 "summary": ai_audit_status["message"],
                 "metrics": {
                     "nguồn": active_audit_provider,
                     "phạm vi": scope_norm,
-                    "đã chấm": ai_audit_status["audited_count"],
+                    "đã đối chiếu": ai_audit_status["audited_count"],
                 },
             }
         )
@@ -1349,34 +1442,57 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--ai-audit",
         dest="run_ai_audit",
         action="store_true",
-        help="Bật Giai đoạn 4 (dùng Gemma 4 E2B thẩm định các ca mỉa mai sâu & kết quả Giai đoạn 3).",
+        help="Bật Giai đoạn 4 (dùng Gemma 4 E2B đối chiếu và so sánh độc lập, không thay đổi kết quả GĐ 3).",
     )
     audit_group.add_argument(
         "--no-ai-audit",
         "--skip-audit",
         dest="run_ai_audit",
         action="store_false",
-        help="Tắt Giai đoạn 4 (mặc định tắt — bỏ qua bước kiểm tra bằng Gemma 4 E2B).",
+        help="Tắt Giai đoạn 4 (mặc định tắt — bỏ qua bước đối chiếu bằng Gemma 4 E2B).",
     )
     parser.set_defaults(run_ai_audit=False)
-    parser.add_argument("--audit-limit", type=int, default=None, help="Giới hạn số comment thẩm định.")
+    parser.add_argument("--audit-limit", type=int, default=None, help="Giới hạn số comment đối chiếu.")
     parser.add_argument(
         "--audit-scope",
-        default="all",
+        default="uncertain",
         choices=["all", "uncertain"],
-        help="Phạm vi Giai đoạn 4: all (toàn bộ bình luận hợp lệ) hoặc uncertain (chỉ các ca khó needs_audit=True).",
+        help="Phạm vi Giai đoạn 4 khi bật: uncertain (mặc định — lọc các ca bất đồng/mỉa mai/top like) hoặc all (toàn bộ).",
     )
-    parser.add_argument("--max-comments", type=int, default=200, help="Số comment tối đa khi crawl.")
+    parser.add_argument("--max-comments", type=int, default=500, help="Số comment tối đa khi crawl.")
     parser.add_argument("--no-replies", action="store_true", help="Không thu thập bình luận trả lời (reply).")
     parser.add_argument(
         "--max-replies-per-comment",
         type=int,
-        default=None,
-        help="Giới hạn số reply tối đa cho mỗi bình luận chính (mặc định: không giới hạn).",
+        default=3,
+        help="Giới hạn số reply tối đa cho mỗi bình luận chính (mặc định: 3).",
     )
     parser.add_argument("--headless-crawl", action="store_true", help="Crawl ẩn trình duyệt.")
     parser.add_argument("--no-crawl-pause", action="store_true", help="Không tạm dừng nhấn Enter.")
-    parser.add_argument("--deduplicate-stats", action="store_true", help="Loại trùng lặp khỏi thống kê.")
+    parser.add_argument(
+        "--browser-profile",
+        default=None,
+        help="Thư mục lưu profile/cookie trình duyệt khi crawl TikTok (mặc định dùng .browser_profile/tiktok_edge).",
+    )
+    parser.add_argument(
+        "--no-browser-profile",
+        action="store_true",
+        help="Không lưu cookie/profile trình duyệt khi crawl (chạy phiên tạm thời).",
+    )
+    dedup_group = parser.add_mutually_exclusive_group()
+    dedup_group.add_argument(
+        "--deduplicate-stats",
+        dest="deduplicate_stats",
+        action="store_true",
+        help="Loại bình luận trùng lặp khỏi thống kê tỷ lệ cảm xúc (mặc định).",
+    )
+    dedup_group.add_argument(
+        "--include-duplicates",
+        dest="deduplicate_stats",
+        action="store_false",
+        help="Tính cả bình luận trùng lặp vào thống kê tỷ lệ cảm xúc.",
+    )
+    parser.set_defaults(deduplicate_stats=True)
     parser.add_argument(
         "--engine",
         default="hybrid",
@@ -1472,6 +1588,8 @@ def main() -> None:
         max_replies_per_comment=args.max_replies_per_comment,
         crawl_headless=args.headless_crawl,
         crawl_interactive_pause=not args.no_crawl_pause,
+        crawl_user_data_dir=args.browser_profile,
+        crawl_use_persistent_profile=not args.no_browser_profile,
         deduplicate_stats=args.deduplicate_stats,
         data_dir=args.data_dir,
         output_dir=args.output,
@@ -1562,7 +1680,7 @@ def main() -> None:
     audit_display_name = (report.get("ai_audit_status") or {}).get("display_name") or "AI Audit"
     if report.get("ai_audit_verdict"):
         v = report["ai_audit_verdict"]
-        print(f"\n=== THẨM ĐỊNH ĐẦU RA ({audit_display_name.upper()}) ===")
+        print(f"\n=== ĐỐI CHIẾU & SO SÁNH ĐẦU RA ({audit_display_name.upper()}) ===")
         print(f"- Đánh giá chung : {v.get('accuracy_verdict')} | Tốt nhất: {v.get('best_model')}")
         print(
             f"- Tỷ lệ mỉa mai  : {v.get('sarcasm_rate_pct')}% "
@@ -1571,7 +1689,7 @@ def main() -> None:
         print(f"- Nhận xét       : {v.get('summary_vi')}")
     elif (report.get("ai_audit_status") or {}).get("requested"):
         st = report["ai_audit_status"]
-        print(f"\n=== THẨM ĐỊNH ĐẦU RA ({audit_display_name.upper()}) ===")
+        print(f"\n=== ĐỐI CHIẾU & SO SÁNH ĐẦU RA ({audit_display_name.upper()}) ===")
         print(f"- Trạng thái     : Không thực hiện được ({st.get('message')})")
 
     if report.get("exported_files"):

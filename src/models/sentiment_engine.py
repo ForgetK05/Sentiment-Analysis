@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -52,6 +53,29 @@ _JOY_CUES = (
     "peak", "fire", "smooth", "incredible", "so cute", "freaking good",
 )
 
+_NEGATION_PREFIX_PATTERN = re.compile(
+    r"(?<!\w)(không|không hề|chưa hề|ko|k|chẳng|chả|đâu có|not|no|never|hardly)\s+$",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+_EMPATHY_OR_PRAISE_PATTERN = re.compile(
+    r"(?<!\w)("
+    r"xúc động|tự hào|thương quá|thương thật|quá đỉnh|đỉnh thật|thật sự đỉnh|"
+    r"xuất sắc|hay quá|tuyệt vời|mãi đỉnh|xứng đáng|nghị lực|hiên ngang|bùng nổ"
+    r")(?!\w)",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+_PLAYFUL_LAUGH_PATTERN = re.compile(
+    r"(😂|🤣|😆|😹|haha|hihi|hehe|kkk+)",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+_HARSH_INSULT_PATTERN = re.compile(
+    r"(?<!\w)(ngu|rác|tởm|kinh tởm|cút|nhục|thất đức|lừa đảo|ghê tởm|vô học|mất dạy)(?!\w)",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
 _AGREEMENT_CUE_PATTERN = re.compile(
     r"(?<!\w)("
     r"đúng rồi|đồng tình|đồng ý|chuẩn luôn|chuẩn quá|chuẩn|chính xác|quá đúng|nói đúng|"
@@ -63,7 +87,7 @@ _AGREEMENT_CUE_PATTERN = re.compile(
 )
 _DISAGREEMENT_CUE_PATTERN = re.compile(
     r"(?<!\w)("
-    r"sai rồi|không đúng|vô lý|xạo|bịp|lấp liếm|nói bừa|nói phét|nói xàm|tào lao|dắt mũi|"
+    r"sai rồi|sai hoàn toàn|không đúng|vô lý|xạo|bịp|lấp liếm|nói bừa|nói phét|nói xàm|tào lao|dắt mũi|"
     r"ngụy biện|phản đối|không đồng ý|cố chấp|ảo tưởng|lạc hậu|chẳng đúng|đâu có đúng|"
     r"disagree|not true|wrong|bullshit|cap|lying|liar|nonsense|propaganda|biased|delusional|"
     r"makes no sense|fake|clickbait"
@@ -73,6 +97,25 @@ _DISAGREEMENT_CUE_PATTERN = re.compile(
 _CONTROVERSY_MARKERS = (
     "bóc phốt", "chỉ trích", "drama", "tranh luận", "tranh cãi", "phản biện", "tiêu cực",
 )
+_HUMOR_MEDIA_MARKERS = (
+    "hài", "troll", "parody", "skit", "giải trí", "châm biếm", "tiểu phẩm", "cà khịa",
+)
+
+
+@lru_cache(maxsize=2048)
+def _compile_word_boundary_pattern(term: str) -> re.Pattern[str]:
+    """Cache regex ranh giới từ cho từ khóa cảm xúc và thực thể video."""
+    return re.compile(rf"(?<!\w){re.escape(term.lower())}(?!\w)", flags=re.UNICODE)
+
+
+def _has_active_pattern(text: str, pattern: re.Pattern[str]) -> bool:
+    """Kiểm tra pattern có xuất hiện và KHÔNG bị phủ định ngay phía trước."""
+    src = text or ""
+    for m in pattern.finditer(src):
+        prefix = src[max(0, m.start() - 18) : m.start()]
+        if not _NEGATION_PREFIX_PATTERN.search(prefix):
+            return True
+    return False
 
 
 def _coerce_media_dict(media_result: Any) -> dict[str, Any] | None:
@@ -101,12 +144,12 @@ def _compute_context_alignment(
     if has_sarcasm_signal:
         return "Nghi ngờ mỉa mai / Cần AI kiểm tra ngữ cảnh", True
 
-    has_agree = bool(_AGREEMENT_CUE_PATTERN.search(cleaned_text or ""))
-    has_disagree = bool(_DISAGREEMENT_CUE_PATTERN.search(cleaned_text or ""))
+    has_agree = _has_active_pattern(cleaned_text, _AGREEMENT_CUE_PATTERN)
+    has_disagree = _has_active_pattern(cleaned_text, _DISAGREEMENT_CUE_PATTERN)
 
     context_meta_text = " ".join(
         str(media_dict.get(k) or "")
-        for k in ("muc_dich_chinh", "sac_thai_noi_dung", "quan_diem_noi_dung")
+        for k in ("muc_dich_chinh", "sac_thai_noi_dung", "quan_diem_noi_dung", "chu_de_chinh", "the_loai_noi_dung")
     ).lower()
     is_controversial_video = any(m in context_meta_text for m in _CONTROVERSY_MARKERS)
 
@@ -203,27 +246,30 @@ def compute_polarity_score(
     emotion_label: str,
     emotion_conf: float,
 ) -> float:
-    """Tính điểm cực tính liên tục [-1.0, +1.0] nhất quán với polarity_label."""
+    """Tính điểm cực tính liên tục [-1.0, +1.0] mượt theo biên độ tự tin và nhất quán với nhãn."""
     p_pos = float(probs.get("POS", 0.0))
     p_neg = float(probs.get("NEG", 0.0))
     p_neu = float(probs.get("NEU", 0.0))
 
-    nudge = 0.0
-    if emotion_label in {"Anger", "Disgust"} and emotion_conf >= 0.5:
-        nudge = -0.08 * emotion_conf
-    elif emotion_label in {"Sadness", "Fear"} and emotion_conf >= 0.5:
-        nudge = -0.04 * emotion_conf
-    elif emotion_label == "Enjoyment" and emotion_conf >= 0.5:
-        nudge = 0.06 * emotion_conf
+    sorted_p = sorted([p_pos, p_neg, p_neu], reverse=True)
+    margin = max(0.0, sorted_p[0] - sorted_p[1])
 
-    raw = p_pos - p_neg + nudge
+    nudge = 0.0
+    if emotion_label in {"Anger", "Disgust"} and emotion_conf >= 0.55:
+        nudge = -0.06 * emotion_conf
+    elif emotion_label in {"Sadness", "Fear"} and emotion_conf >= 0.60:
+        nudge = -0.03 * emotion_conf
+    elif emotion_label == "Enjoyment" and emotion_conf >= 0.55:
+        nudge = 0.05 * emotion_conf
+
+    raw = (p_pos - p_neg) * (0.65 + 0.35 * margin) + nudge
 
     if polarity_label == "NEG":
-        polarity_score = float(np.clip(min(raw, -0.21), -1.0, -0.21))
+        polarity_score = float(np.clip(min(raw, -0.16), -1.0, -0.16))
     elif polarity_label == "POS":
-        polarity_score = float(np.clip(max(raw, 0.21), 0.21, 1.0))
+        polarity_score = float(np.clip(max(raw, 0.16), 0.16, 1.0))
     else:
-        polarity_score = float(np.clip(raw * (1.0 - 0.5 * p_neu), -0.19, 0.19))
+        polarity_score = float(np.clip(raw * (1.0 - 0.6 * p_neu), -0.14, 0.14))
 
     return round(polarity_score, 4)
 
@@ -433,6 +479,60 @@ class CommentAnalyzer:
         )
 
     @staticmethod
+    def _has_active_cue(text: str, cues: Sequence[str]) -> bool:
+        """Kiểm tra từ khóa cảm xúc có tồn tại theo ranh giới từ và KHÔNG bị phủ định ngay phía trước."""
+        low = (text or "").lower()
+        for cue in cues:
+            pattern = _compile_word_boundary_pattern(cue)
+            for m in pattern.finditer(low):
+                prefix = low[max(0, m.start() - 18) : m.start()]
+                if not _NEGATION_PREFIX_PATTERN.search(prefix):
+                    return True
+        return False
+
+    @staticmethod
+    def _branch_weight(base_w: float, probs_map: dict[str, float]) -> float:
+        """Điều tiết trọng số theo biên độ tự tin của từng nhánh mô hình."""
+        if not probs_map:
+            return 0.0
+        vals = sorted((float(v) for v in probs_map.values()), reverse=True)
+        margin = vals[0] - (vals[1] if len(vals) > 1 else 0.0)
+        sharpness = max(0.35, min(1.35, 0.55 + margin))
+        return base_w * sharpness
+
+    @staticmethod
+    def _extract_protected_media_terms(media_dict: dict[str, Any] | None) -> set[str]:
+        """Trích xuất thực thể chính và từ khóa từ ngữ cảnh video (đúng schema MediaAnalysisResult)."""
+        if not media_dict:
+            return set()
+        protected: set[str] = set()
+        for key in ("doi_tuong_chinh", "tu_khoa"):
+            val = media_dict.get(key)
+            if isinstance(val, str):
+                items = [part.strip() for part in val.split(",") if part.strip()]
+            elif isinstance(val, (list, tuple, set)):
+                items = [str(x).strip() for x in val if str(x).strip()]
+            else:
+                items = []
+            for raw in items:
+                raw_token = raw.lstrip("#").strip()
+                clean_term = raw_token.lower()
+                if len(clean_term) >= 3 or (len(raw_token) >= 2 and raw_token.isupper()):
+                    protected.add(clean_term)
+        return protected
+
+    @staticmethod
+    def _matches_any_protected_term(text: str, terms: set[str]) -> bool:
+        """Kiểm tra văn bản có nhắc tới ít nhất 1 thực thể/từ khóa được bảo vệ theo ranh giới từ."""
+        if not text or not terms:
+            return False
+        low = text.lower()
+        for term in terms:
+            if _compile_word_boundary_pattern(term).search(low):
+                return True
+        return False
+
+    @staticmethod
     def _compact_benchmark_metrics(
         raw_bench: dict[str, Any],
         cache_dir: Path,
@@ -485,30 +585,39 @@ class CommentAnalyzer:
     def _ensemble_formula_info(self) -> dict[str, str]:
         if self.engine_mode == "classical":
             return {
-                "all": "0.85 × ML Meta-Ensemble + 0.15 × Bilingual Lexicon",
+                "all": "Confidence-Weighted (0.85 × ML Meta-Ensemble + 0.15 × Bilingual Lexicon)",
             }
         return {
-            "vi": "0.40 × PhoBERT + 0.20 × ViSoBERT + 0.25 × ML Meta-Ensemble (VI) + 0.15 × Lexicon (VI)",
-            "en": "0.60 × Twitter-RoBERTa + 0.25 × ML Meta-Ensemble (EN) + 0.15 × Lexicon (EN)",
+            "vi": "Confidence-Weighted (0.40 × PhoBERT + 0.20 × ViSoBERT + 0.25 × ML Meta-Ensemble (VI) + 0.15 × Lexicon (VI))",
+            "en": "Confidence-Weighted (0.60 × Twitter-RoBERTa + 0.25 × ML Meta-Ensemble (EN) + 0.15 × Lexicon (EN))",
         }
 
-    @staticmethod
+    @classmethod
     def _apply_emotion_cues(
+        cls,
         emo_probs: dict[str, float],
         cleaned_text: str,
+        original_text: str = "",
     ) -> dict[str, float]:
-        low = cleaned_text.lower()
         boosted = dict(emo_probs)
-        if any(cue in low for cue in _ANGER_CUES):
-            boosted["Anger"] = boosted.get("Anger", 0.0) + 0.25
-        if any(cue in low for cue in _DISGUST_CUES):
-            boosted["Disgust"] = boosted.get("Disgust", 0.0) + 0.25
-        if any(cue in low for cue in _FEAR_CUES):
-            boosted["Fear"] = boosted.get("Fear", 0.0) + 0.30
-        if any(cue in low for cue in _SADNESS_CUES):
-            boosted["Sadness"] = boosted.get("Sadness", 0.0) + 0.20
-        if any(cue in low for cue in _JOY_CUES):
-            boosted["Enjoyment"] = boosted.get("Enjoyment", 0.0) + 0.15
+        combined_text = f"{cleaned_text} {original_text}".strip()
+        has_empathy_praise = bool(_EMPATHY_OR_PRAISE_PATTERN.search(cleaned_text))
+        has_laugh = bool(_PLAYFUL_LAUGH_PATTERN.search(combined_text))
+        has_harsh_insult = bool(_HARSH_INSULT_PATTERN.search(cleaned_text))
+
+        # Khuếch đại tỷ lệ (multiplicative scaling) + kiểm tra phủ định để tránh méo xác suất
+        if cls._has_active_cue(cleaned_text, _ANGER_CUES):
+            boosted["Anger"] = boosted.get("Anger", 0.0) * 1.30 + 0.08
+        if cls._has_active_cue(cleaned_text, _DISGUST_CUES):
+            boosted["Disgust"] = boosted.get("Disgust", 0.0) * 1.30 + 0.08
+        if cls._has_active_cue(cleaned_text, _FEAR_CUES):
+            boosted["Fear"] = boosted.get("Fear", 0.0) * 1.35 + 0.08
+        if cls._has_active_cue(cleaned_text, _SADNESS_CUES) and not has_empathy_praise and not has_laugh:
+            boosted["Sadness"] = boosted.get("Sadness", 0.0) * 1.25 + 0.06
+        if (cls._has_active_cue(cleaned_text, _JOY_CUES) or has_empathy_praise) and not has_harsh_insult:
+            boosted["Enjoyment"] = boosted.get("Enjoyment", 0.0) * 1.25 + 0.08
+        elif has_laugh and not has_harsh_insult:
+            boosted["Enjoyment"] = boosted.get("Enjoyment", 0.0) * 1.15 + 0.05
 
         total = sum(boosted.values())
         if total > 0:
@@ -524,6 +633,13 @@ class CommentAnalyzer:
     ) -> tuple[list[AnalyzedComment], dict[str, Any]]:
         """Phân tích toàn bộ comment hợp lệ (tự định tuyến VI/EN qua mô hình đúng ngôn ngữ)."""
         media_dict = _coerce_media_dict(media_result)
+        protected_media_terms = self._extract_protected_media_terms(media_dict)
+        context_meta_text = " ".join(
+            str(media_dict.get(k) or "")
+            for k in ("muc_dich_chinh", "sac_thai_noi_dung", "quan_diem_noi_dung", "chu_de_chinh", "the_loai_noi_dung")
+        ).lower() if media_dict else ""
+        is_humor_media = any(m in context_meta_text for m in _HUMOR_MEDIA_MARKERS)
+
         valid_indices = [idx for idx, item in enumerate(preprocessed) if item.is_valid]
         if not valid_indices:
             self.last_model_timings = {}
@@ -676,44 +792,99 @@ class CommentAnalyzer:
                 viso_lbl = ""
                 raw_emo_probs = emo_ens_res["scores"] or {"Other": 1.0}
 
-            emo_probs = self._apply_emotion_cues(raw_emo_probs, item.cleaned_text)
+            emo_probs = self._apply_emotion_cues(
+                raw_emo_probs,
+                item.cleaned_text,
+                original_text=item.original_text,
+            )
             emo_label = max(emo_probs, key=emo_probs.get)  # type: ignore[arg-type]
             emo_conf = round(float(emo_probs[emo_label]), 4)
 
+            # Tổ hợp xác suất theo trọng số động dựa trên độ tự tin từng nhánh
             hybrid_probs: dict[str, float] = {}
             if run_dl and dl_probs is not None:
                 if lang == "vi" and viso_probs is not None:
+                    w_dl = self._branch_weight(0.40, dl_probs)
+                    w_viso = self._branch_weight(0.20, viso_probs)
+                    w_ml = self._branch_weight(0.25, ml_ens_res["scores"])
+                    w_lex = self._branch_weight(0.15, lex_res["scores"])
                     for lbl in ("POS", "NEG", "NEU"):
                         hybrid_probs[lbl] = (
-                            0.40 * float(dl_probs.get(lbl, 0.0))
-                            + 0.20 * float(viso_probs.get(lbl, 0.0))
-                            + 0.25 * float(ml_ens_res["scores"].get(lbl, 0.0))
-                            + 0.15 * float(lex_res["scores"].get(lbl, 0.0))
+                            w_dl * float(dl_probs.get(lbl, 0.0))
+                            + w_viso * float(viso_probs.get(lbl, 0.0))
+                            + w_ml * float(ml_ens_res["scores"].get(lbl, 0.0))
+                            + w_lex * float(lex_res["scores"].get(lbl, 0.0))
                         )
                 else:
-                    # Nhánh Tiếng Anh: 0.60 Twitter-RoBERTa + 0.25 ML Ensemble(EN) + 0.15 Lexicon(EN)
+                    w_dl = self._branch_weight(0.60, dl_probs)
+                    w_ml = self._branch_weight(0.25, ml_ens_res["scores"])
+                    w_lex = self._branch_weight(0.15, lex_res["scores"])
                     for lbl in ("POS", "NEG", "NEU"):
                         hybrid_probs[lbl] = (
-                            0.60 * float(dl_probs.get(lbl, 0.0))
-                            + 0.25 * float(ml_ens_res["scores"].get(lbl, 0.0))
-                            + 0.15 * float(lex_res["scores"].get(lbl, 0.0))
+                            w_dl * float(dl_probs.get(lbl, 0.0))
+                            + w_ml * float(ml_ens_res["scores"].get(lbl, 0.0))
+                            + w_lex * float(lex_res["scores"].get(lbl, 0.0))
                         )
             else:
-                # Chế độ thuần Classical ML (--engine classical): 0.85 ML Ensemble + 0.15 Lexicon
+                w_ml = self._branch_weight(0.85, ml_ens_res["scores"])
+                w_lex = self._branch_weight(0.15, lex_res["scores"])
                 for lbl in ("POS", "NEG", "NEU"):
                     hybrid_probs[lbl] = (
-                        0.85 * float(ml_ens_res["scores"].get(lbl, 0.0))
-                        + 0.15 * float(lex_res["scores"].get(lbl, 0.0))
+                        w_ml * float(ml_ens_res["scores"].get(lbl, 0.0))
+                        + w_lex * float(lex_res["scores"].get(lbl, 0.0))
                     )
 
-            # Cơ chế nhất quán Emotion-Polarity
+            init_total_h = sum(hybrid_probs.values()) or 1.0
+            hybrid_probs = {k: v / init_total_h for k, v in hybrid_probs.items()}
+
+            low_clean = (item.cleaned_text or "").lower()
+            combined_low = f"{low_clean} {(item.original_text or '').lower()}"
+            has_sarcasm = bool(item.has_sarcasm_signal)
+            has_empathy_praise = bool(_EMPATHY_OR_PRAISE_PATTERN.search(item.cleaned_text or ""))
+            has_disagree_cue = _has_active_pattern(item.cleaned_text or "", _DISAGREEMENT_CUE_PATTERN)
+            has_laugh = bool(_PLAYFUL_LAUGH_PATTERN.search(combined_low))
+            has_harsh_insult = bool(_HARSH_INSULT_PATTERN.search(item.cleaned_text or ""))
+            hits_protected_media_term = self._matches_any_protected_term(low_clean, protected_media_terms)
+
+            # 1. Bảo vệ thực thể chính trong video / lời khen xúc động khỏi phạt nhầm NEG (tránh can thiệp câu mỉa mai)
             if (
-                emo_label in {"Anger", "Disgust", "Fear"}
-                and emo_conf >= 0.55
-                and float(lex_res["scores"].get("NEG", 0.0)) >= 0.50
+                has_empathy_praise
+                and not has_disagree_cue
+                and not has_harsh_insult
+                and not has_sarcasm
             ):
-                hybrid_probs["NEG"] += 0.25
-                hybrid_probs["POS"] *= 0.65
+                pos_mult = 1.30 if hits_protected_media_term else 1.25
+                hybrid_probs["POS"] = hybrid_probs.get("POS", 0.0) * pos_mult + 0.10
+                hybrid_probs["NEG"] = hybrid_probs.get("NEG", 0.0) * 0.65
+
+            # 2. Giảm phạt NEG giả với bình luận trêu vui có emoji cười (bảo toàn câu có dấu hiệu mỉa mai)
+            if (
+                has_laugh
+                and not has_sarcasm
+                and not has_disagree_cue
+                and not has_harsh_insult
+            ):
+                if is_humor_media:
+                    hybrid_probs["NEG"] = hybrid_probs.get("NEG", 0.0) * 0.70
+                    hybrid_probs["POS"] = hybrid_probs.get("POS", 0.0) * 1.15 + 0.04
+                elif hybrid_probs.get("NEG", 0.0) < 0.72:
+                    hybrid_probs["NEG"] = hybrid_probs.get("NEG", 0.0) * 0.80
+                    hybrid_probs["POS"] = hybrid_probs.get("POS", 0.0) * 1.10 + 0.03
+
+            # 3. Nắn các ca phản bác/mỉa mai bị nhận nhầm thành POS (đã kiểm tra phủ định)
+            if has_disagree_cue and hybrid_probs.get("POS", 0.0) > hybrid_probs.get("NEG", 0.0):
+                hybrid_probs["POS"] = hybrid_probs.get("POS", 0.0) * 0.60
+                hybrid_probs["NEG"] = hybrid_probs.get("NEG", 0.0) * 1.25 + 0.12
+
+            # 4. Cơ chế nhất quán Emotion-Polarity (dùng hệ số nhân tỷ lệ, không phạt nhầm ca xúc động)
+            if (
+                not has_empathy_praise
+                and emo_label in {"Anger", "Disgust", "Fear"}
+                and emo_conf >= 0.60
+                and float(lex_res["scores"].get("NEG", 0.0)) >= 0.55
+            ):
+                hybrid_probs["NEG"] = hybrid_probs.get("NEG", 0.0) * 1.25 + 0.08
+                hybrid_probs["POS"] = hybrid_probs.get("POS", 0.0) * 0.70
 
             total_h = sum(hybrid_probs.values()) or 1.0
             hybrid_probs = {k: round(v / total_h, 4) for k, v in hybrid_probs.items()}
