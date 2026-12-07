@@ -13,6 +13,7 @@ Tài liệu này hướng dẫn từng bước từ máy trắng để thiết l
 - [Tổng quan hệ sinh thái mô hình AI/ML cục bộ & Chu kỳ tài nguyên](#tổng-quan-hệ-sinh-thái-mô-hình-aiml-cục-bộ--chu-kỳ-tài-nguyên)
 - [1. Yêu cầu phần cứng & Cài đặt phần mềm tiên quyết](#1-yêu-cầu-phần-cứng--cài-đặt-phần-mềm-tiên-quyết)
 - [2. Cài đặt Local AI `Gemma 4 E2B` qua Docker Ollama (Khuyến nghị)](#2-cài-đặt-local-ai-gemma-4-e2b-qua-docker-ollama-khuyến-nghị)
+  - [2.5. Cấu hình Google Gemini API Fallback & Tệp `.env` (Tự động dự phòng)](#25-cấu-hình-google-gemini-api-fallback--tệp-env-tự-động-dự-phòng)
 - [3. Thiết lập môi trường Python (`hand_env`), Jupyter Kernel & Cache cục bộ](#3-thiết-lập-môi-trường-python-hand_env-jupyter-kernel--cache-cục-bộ)
 - [4. Quy trình kiểm thử 5 tầng (Verification Checklist)](#4-quy-trình-kiểm-thử-5-tầng-verification-checklist)
 - [5. Tùy chỉnh theo cấu hình phần cứng & Tham số vận hành Pipeline](#5-tùy-chỉnh-theo-cấu-hình-phần-cứng--tham-số-vận-hành-pipeline)
@@ -31,7 +32,7 @@ Tài liệu này hướng dẫn từng bước từ máy trắng để thiết l
 | **Giai đoạn 3A** (ML cổ điển) | `5 họ Classical ML v3` (mặc định 5 đại diện + Smart Meta-Ensemble; `--full-models` chạy đủ 10+1 Polarity & 6+1 Emotion; Word+Char TF-IDF + 15 Social Features) | Huấn luyện & suy luận song ngữ từ `h-i-e-u/vietnamese-SA-dataset`, `ura-hcmut/UIT-VSMEC`, `cardiffnlp/tweeteval` và `dair-ai/emotion` | **CPU + RAM** | `models/classical_ml/vi/` (~179 MB) & `models/classical_ml/en/` (~223 MB) (`.joblib`) |
 | **Giai đoạn 3B** (DL Tiếng Việt) | `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion` | Tải lười (chỉ nạp khi có comment `vi`), suy luận cực tính 3 lớp & cảm xúc 7 cung bậc (`batch_size=32`, `max_length=256`) | **CPU + RAM** | Cache HuggingFace |
 | **Giai đoạn 3B** (DL Tiếng Anh) | `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base` | Tải lười (chỉ nạp khi có comment `en`), suy luận cực tính 3 lớp & cảm xúc 7 cung bậc | **CPU + RAM** | Cache HuggingFace |
-| **Giai đoạn 4** (AI Đầu ra) | `gemma4-e2b-opt` | Thẩm định độc lập theo lô `batch_size=8` (`temperature=0.1`), phát hiện mỉa mai (`sarcasm`) & viết đánh giá tổng kết | **GPU (4 GB VRAM)** | `AI_Local/gemma4-e2b/ollama_models/` |
+| **Giai đoạn 4** (AI Đầu ra) | `gemma4-e2b-opt` *(tự fallback Google Gemini API nếu Ollama tắt)* | Thẩm định độc lập theo lô (`batch_size=8` với Local Ollama hoặc `20` với Google Gemini API; `temperature=0.1`), phát hiện mỉa mai (`sarcasm`) & viết đánh giá tổng kết | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` |
 
 ### Chu kỳ luân chuyển tài nguyên GPU 4 GB ↔ CPU/RAM
 
@@ -275,6 +276,51 @@ Nếu máy bạn không cài được Docker Desktop/WSL2, bạn có thể cài 
 
 ---
 
+### 2.5. Cấu hình Google Gemini API Fallback & Tệp `.env` (Tự động dự phòng)
+
+Hệ thống tích hợp lớp điều phối `LLMClient` (`src/models/llm_client.py`) cho phép dùng **Local Ollama (`gemma4-e2b-opt`) làm ưu tiên số 1**, nhưng **tự động chuyển sang Google Gemini API** khi Ollama chưa bật, chưa tải model hoặc mất kết nối giữa chừng (chỉ cần cấu hình `.env`).
+
+#### Biến môi trường trong tệp `.env` (tại gốc dự án `e:\A\Sentiment-Analysis\.env`)
+
+```dotenv
+# Tùy chọn ghi đè Local Ollama (nếu đổi cổng hoặc model)
+OLLAMA_URL=http://localhost:11434
+OLLAMA_MODEL=gemma4-e2b-opt
+
+# Cấu hình Google Gemini API dự phòng khi Local Ollama không chạy
+GEMINI_API_KEY=AIzaSy...your_real_key...
+GEMINI_MODEL=gemini-2.5-flash
+# Tùy chọn ghi đè chuỗi fallback (mặc định dùng chuỗi 6 model bên dưới nếu bỏ trống)
+# GEMINI_FALLBACK_MODELS=gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.8-flash,gemini-flash-latest
+```
+
+- **`GEMINI_API_KEY`** *(hoặc biến dự phòng `GOOGLE_API_KEY`)*: API key lấy từ Google AI Studio. Hệ thống tự bỏ qua các chuỗi giữ chỗ (`your_google_ai_studio_api_key_here`, `your_gemini_api_key_here`, `your_api_key_here`). Tệp `.env` và `.env.local` đã được đưa vào `.gitignore` để tránh lộ khóa lên Git.
+- **`GEMINI_MODEL`**: Model ưu tiên đầu tiên khi chạy chế độ Google API (mặc định `gemini-2.5-flash`; có thể ghi đè qua cờ CLI `--gemini-model` hoặc chỉ định file `.env` khác qua `--env-file`).
+- **`GEMINI_FALLBACK_MODELS`** *(chuỗi 6 model mặc định — `DEFAULT_GEMINI_FALLBACK_MODELS`)*: Nếu không khai báo trong `.env`, `LLMClient` tự động thử lần lượt theo thứ tự ưu tiên:
+  1. `gemini-2.5-flash`
+  2. `gemini-2.5-flash-lite`
+  3. `gemini-3.5-flash-lite`
+  4. `gemini-3.5-flash`
+  5. `gemini-3.8-flash`
+  6. `gemini-flash-latest`
+
+#### Cơ chế Retry, Fallback theo mã trạng thái HTTP & Batch Size
+
+| Tình huống / Mã HTTP | Hành vi của `LLMClient` (`src/models/llm_client.py`) |
+| :--- | :--- |
+| **`HTTP 200`** (khi `check_ready`) | Kết nối thành công; nếu phải chuyển sang model dự phòng do `404`, `LLMClient` tự cập nhật `self.gemini_model` sang model khả dụng. |
+| **`HTTP 400`, `401`, `403`** | Lỗi xác thực / khóa `GEMINI_API_KEY` không hợp lệ → dừng ngay và báo rõ lỗi kiểm tra khóa trong `.env`. |
+| **`HTTP 404`** | Model không tồn tại trên endpoint `/v1beta/models/...` → tự động nhảy sang model kế tiếp trong chuỗi 6 model. Nếu tất cả đều `404`, gọi `/v1beta/models` (`_list_available_gemini_flash_models`) để liệt kê các model Flash đang khả dụng trên API key. |
+| **`HTTP 429`, `500`, `502`, `503`, `504`** hoặc `Timeout` / `ConnectionError` | **Retry trên cùng model** với độ trễ lũy tiến `min(8.0, 2**attempt)` giây (hoặc tôn trọng header `Retry-After` giới hạn `[1.0, 8.0]` giây; tối đa `min(max_retries, 2)` lần cho model đầu tiên và `min(max_retries, 1)` lần cho các model dự phòng, với `max_retries=4`). Nếu vẫn lỗi, chuyển sang model kế tiếp trong `_FALLBACKABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}`. |
+| **Chuyển đổi giữa chừng ở runtime** | Nếu đang dùng Local Ollama mà `_call_ollama_chat()` gặp `ConnectionError`, `chat_json_text()` tự kiểm tra Gemini và chuyển sang Google API ngay mà không làm gián đoạn pipeline. |
+| **Tối ưu sinh JSON & Batch size** | Đặt `responseMimeType="application/json"`, `responseJsonSchema=schema`, `temperature=0.1`, `topP=0.9`; với dòng `2.5` khi `think=False`, tự gắn `thinkingConfig: {"thinkingBudget": 0}`. Khi chạy Google API ở Giai đoạn 4, `GemmaAuditor.batch_size` tự nâng từ `8` (Local) lên **`20` bình luận/lô**. |
+
+#### Cơ chế `.env` Hot-Reload trong Jupyter (`main.ipynb`)
+
+Hàm `load_project_env()` duy trì tập khóa `_DOTENV_MANAGED_KEYS`: mỗi khi `LLMClient` hoặc `resolve_gemini_api_key()` được gọi lại, hệ thống đọc lại tệp `.env` (qua `python-dotenv` hoặc parser nội bộ), tự động **cập nhật giá trị mới** cho các khóa do `.env` quản lý và **xóa khỏi `os.environ`** những khóa đã bị gỡ khỏi `.env` (nhưng vẫn giữ nguyên biến môi trường hệ thống bên ngoài khi `override=False`). Nhờ vậy, bạn có thể sửa `GEMINI_API_KEY` hoặc `GEMINI_MODEL` trong `.env` và chạy lại cell trong `main.ipynb` **mà không cần khởi động lại Jupyter Kernel**.
+
+---
+
 ## 3. Thiết lập môi trường Python (`hand_env`), Jupyter Kernel & Cache cục bộ
 
 ### 3.1. Tạo môi trường Conda Python 3.12 và cài `requirements.txt`
@@ -289,7 +335,10 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-**Lưu ý về phiên bản thư viện trong `requirements.txt`:**
+**Lưu ý về các gói thư viện trong `requirements.txt` (24 gói):**
+- `python-dotenv>=1.0.0`: Đọc và hot-reload tệp `.env` phục vụ Google Gemini API Fallback trong Jupyter/CLI (`llm_client.py` cũng có parser nội bộ dự phòng nếu thiếu gói này).
+- `scipy>=1.11.0`: Cung cấp cấu trúc ma trận thưa (`scipy.sparse`) để ghép nối Word TF-IDF, Char-WB TF-IDF và 15 Social Features trong Classical ML v3.
+- `hf_xet>=1.8.0`: Tăng tốc tải trọng số mô hình HuggingFace qua giao thức Xet Storage (giảm thời gian tải lần đầu cho `PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `Faster-Whisper`).
 - `transformers>=4.41.0,<5.0.0` và `huggingface-hub>=0.34.0,<1.0.0` đã được ghim tương thích cho `PhoBERT`, `ViSoBERT` và `Twitter-RoBERTa`.
 - Dự án cố tình **không** sử dụng `datasets` / `pyarrow` trong `src/models/classical_ml.py` để tránh lỗi Windows Application Control chặn file DLL `pyarrow._fs`. Không cần cài thêm `pyarrow`.
 
@@ -305,7 +354,7 @@ python -m ipykernel install --user --name hand_env --display-name "hand_env"
 
 Dự án cũng đã cấu hình sẵn `.vscode/settings.json` trỏ trình quản lý môi trường mặc định sang Conda (`"python-envs.defaultEnvManager": "ms-python.python:conda"`). Khi mở `main.ipynb` trong VS Code, bấm **Select Kernel → Python Environments / Jupyter Kernel → `hand_env` (Python 3.12)**.
 
-### 3.3. Khởi tạo trình duyệt Microsoft Edge cho Playwright
+### 3.3. Khởi tạo trình duyệt Microsoft Edge & Quản lý phiên đăng nhập (`.browser_profile/tiktok_edge`)
 
 Bước thu thập bình luận TikTok và tải bài đăng Photo Mode (`src/ingestion/tiktok_collector.py`) mở trình duyệt Microsoft Edge qua Playwright (`channel="msedge"`). Chạy lệnh sau trong `hand_env` để đảm bảo driver Playwright đã sẵn sàng:
 
@@ -313,6 +362,12 @@ Bước thu thập bình luận TikTok và tải bài đăng Photo Mode (`src/in
 conda activate hand_env
 playwright install msedge
 ```
+
+**Lưu ý về phiên đăng nhập lâu dài tại `.browser_profile/tiktok_edge`:**
+- **Lưu phiên tự động (`DEFAULT_BROWSER_PROFILE_DIR`):** Mặc định cả CLI lẫn `main.ipynb` (`CRAWL_USE_PERSISTENT_PROFILE = True`) đều chạy Edge với persistent context lưu tại `.browser_profile/tiktok_edge`. Khi bạn đăng nhập TikTok hoặc vượt CAPTCHA một lần, cookie và phiên đăng nhập được giữ lại cho các lần crawl sau, giúp hạn chế popup bắt đăng nhập và tăng độ ổn định khi mở rộng bình luận/reply (đồng thời `_dismiss_tiktok_login_modal()` tự đóng modal đăng nhập nếu xuất hiện).
+- **Bảo mật Git:** Thư mục `.browser_profile/` đã được khai báo trong `.gitignore` nên cookie và dữ liệu phiên trình duyệt không bị đẩy lên repository.
+- **Tắt lưu phiên hoặc đổi profile:** Nếu muốn chạy phiên ẩn danh tạm thời không dùng cookie đã lưu, truyền `--no-browser-profile` trên CLI (hoặc đặt `CRAWL_USE_PERSISTENT_PROFILE = False` trong `main.ipynb`). Nếu muốn tách riêng nhiều tài khoản/hồ sơ, truyền `--browser-profile ".browser_profile/ten_khac"`.
+- **Xử lý khóa profile / đăng xuất:** Không mở đồng thời hai phiên Playwright dùng chung một thư mục `.browser_profile/tiktok_edge`. Nếu muốn xóa phiên đăng nhập cũ để đăng nhập lại từ đầu, đóng hết cửa sổ Edge do Playwright mở rồi xóa thư mục `.browser_profile/tiktok_edge`.
 
 ### 3.4. Chuyển cache HuggingFace & Faster-Whisper sang ổ khác *(Tùy chọn nếu ổ `C:` ít trống)*
 
@@ -373,7 +428,7 @@ $body = '{"model":"gemma4-e2b-opt","stream":false,"think":false,"messages":[{"ro
    ```powershell
    conda activate hand_env
    cd E:\A\Sentiment-Analysis
-   python -c "import torch, transformers, faster_whisper, av, cv2, underthesea, sklearn, playwright, yt_dlp; print('OK:', torch.__version__, transformers.__version__)"
+   python -c "import torch, transformers, faster_whisper, av, cv2, underthesea, sklearn, scipy, dotenv, playwright, yt_dlp; print('OK:', torch.__version__, transformers.__version__)"
    ```
 2. Kiểm thử đọc khung hình video + lời thoại Whisper + `gemma4-e2b-opt` (nếu đã có sẵn video `.mp4` bất kỳ trong `data/<post_id>/video.mp4`, thay `<post_id>` tương ứng):
    ```powershell
@@ -389,8 +444,8 @@ cd E:\A\Sentiment-Analysis
 python -m src.pipeline --input-dir data/<post_id> --engine classical --skip-media --output outputs/smoke_test
 ```
 
-*Đạt yêu cầu:* Lệnh chạy xong không lỗi, CLI in bảng `TIẾN TRÌNH 4 GIAI ĐOẠN` và xuất đủ **8 tệp** trong `outputs/smoke_test/`:
-`report.html` (mở trực tiếp bằng trình duyệt để xem luồng pipeline, 5 họ mô hình và Comment X-Ray), `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png`.
+*Đạt yêu cầu:* Lệnh chạy xong không lỗi, CLI in bảng `TIẾN TRÌNH 4 GIAI ĐOẠN` và xuất đủ **8 tệp tự động** trong `outputs/smoke_test/`:
+`report.html` (mở trực tiếp bằng trình duyệt để xem luồng pipeline, 5 họ mô hình và Comment X-Ray), `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png` (và tệp thứ 9 `dashboard.png` nếu truyền thêm `--save-chart outputs/smoke_test/dashboard.png` hoặc gọi `plot_sentiment_dashboard()`).
 
 ### Lệnh xả sạch VRAM thủ công (khi cần nhường GPU ngay lập tức)
 ```powershell
@@ -412,7 +467,7 @@ Sau khi chạy lệnh trên, kiểm tra lại `docker exec -it gemma4-e2b ollama
 
 ### 5.2. Chạy bằng `main.ipynb` & Bảng tham số CLI (`python -m src.pipeline`)
 
-- **Chạy giao diện Notebook:** Mở `main.ipynb`, chọn kernel `hand_env`, chạy Cell 1 để chọn tương tác (hoặc gán cứng): nguồn đầu vào (`1. Link TikTok` / `2. Thư mục đã chuẩn bị sẵn`), chế độ Giai đoạn 3 (`ENGINE_MODE`: `1. classical` / `2. hybrid`), phạm vi mô hình (`FULL_MODELS = False` mặc định 5 đại diện + Ensemble, hoặc `True` đủ 10+1), và tùy chọn thẩm định Giai đoạn 4 (`RUN_AI_AUDIT`, `AUDIT_SCOPE`); sau đó chạy lần lượt các cell còn lại để xem bảng tiến trình, link mở `report.html` và 2 biểu đồ `dashboard_overview.png`, `dashboard_models.png`.
+- **Chạy giao diện Notebook:** Mở `main.ipynb`, chọn kernel `hand_env`, chạy Cell 1 để chọn tương tác (hoặc gán cứng): nguồn đầu vào (`1. Link TikTok` / `2. Thư mục đã chuẩn bị sẵn`), chế độ Giai đoạn 3 (`ENGINE_MODE`: `1. classical` / `2. hybrid`), phạm vi mô hình (`FULL_MODELS = False` mặc định 5 đại diện + Ensemble, hoặc `True` đủ 10+1), và tùy chọn thẩm định Giai đoạn 4 (`RUN_AI_AUDIT` mặc định hỏi `N`, `AUDIT_SCOPE` mặc định `"uncertain"`), cùng các cấu hình mặc định `MAX_COMMENTS = 500`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`; sau đó chạy lần lượt các cell còn lại để xem bảng tiến trình, link mở `report.html` và 2 biểu đồ `dashboard_overview.png`, `dashboard_models.png`.
 - **Chạy bằng dòng lệnh CLI:**
   ```powershell
   conda activate hand_env
@@ -432,20 +487,23 @@ Sau khi chạy lệnh trên, kiểm tra lại `docker exec -it gemma4-e2b ollama
 | `--engine` | `hybrid` | Chế độ Giai đoạn 3: `1`/`classical` (ML truyền thống v3, 0% DL) hoặc `2`/`hybrid` (ML v3 + DL). |
 | `--full-models` | `False` | Chạy và xuất đủ cả 10+1 mô hình Classical ML (mặc định tắt: chỉ chạy 5 đại diện cho 5 họ ML + Ensemble và bỏ qua ML Emotion ở chế độ `hybrid`). |
 | `--retrain-ml` | `False` | Huấn luyện lại cụm mô hình Classical ML v3 (`vi` & `en`) trước khi chạy. |
-| `--ollama-url` | `http://localhost:11434` | Địa chỉ API Ollama (đổi nếu chạy Ollama trên máy khác trong LAN). |
-| `--ollama-model` | `gemma4-e2b-opt` | Tên model Ollama dùng ở Giai đoạn 1 và Giai đoạn 4. |
+| `--ollama-url` | `http://localhost:11434` | Địa chỉ API Ollama (hoặc đọc `OLLAMA_URL` từ `.env`; đổi nếu chạy Ollama trên máy khác trong LAN). |
+| `--ollama-model` | `gemma4-e2b-opt` | Tên model Ollama dùng ở Giai đoạn 1 và Giai đoạn 4 (hoặc đọc `OLLAMA_MODEL` từ `.env`). |
+| `--gemini-model` | `None` (`gemini-2.5-flash`) | Tên model Google Gemini dự phòng khi Ollama tắt (ưu tiên đọc `GEMINI_MODEL` từ `.env` nếu không truyền cờ). |
+| `--env-file` | `None` (tự tìm `.env`) | Đường dẫn tới tệp `.env` chứa `GEMINI_API_KEY` và cấu hình fallback (mặc định tìm `.env` ở thư mục hiện tại hoặc gốc dự án). |
 | `--whisper-model` | `small` | Kích thước Faster-Whisper (`tiny`, `base`, `small`, `medium`). Dùng `tiny` hoặc `base` nếu RAM hạn chế. |
 | `--no-audio` | `False` | Bỏ qua tách âm thanh & Whisper ở Giai đoạn 1. |
 | `--device` | `cpu` | Thiết bị chạy Transformer ở Giai đoạn 3 (`cpu`, `cuda`, `auto`). |
-| `--ai-audit` / `--no-ai-audit` | `False` (tắt) | Bật hoặc tắt Giai đoạn 4 (dùng Gemma 4 E2B thẩm định & đối chiếu mô hình; `--skip-audit` là bí danh của `--no-ai-audit`). |
-| `--audit-scope` | `all` | Phạm vi Giai đoạn 4: `all` (toàn bộ bình luận hợp lệ) hoặc `uncertain` (chỉ các ca khó `needs_audit=True`). |
-| `--audit-limit` | `None` | Giới hạn số bình luận gửi Gemma 4 thẩm định ở Giai đoạn 4 (`None` = chấm 100% tập đã chọn). |
-| `--max-comments` | `200` | Số bình luận tối đa thu thập qua Playwright Edge (gồm cả reply nếu bật). |
-| `--no-replies` / `--max-replies-per-comment` | `False` / `None` | Tắt thu thập bình luận trả lời (reply), hoặc giới hạn số reply tối đa dưới mỗi bình luận chính. |
-| `--deduplicate-stats` | `False` | Loại bình luận copy-paste trùng lặp (`is_duplicate=True`) khỏi bảng thống kê tỷ lệ `%`. |
+| `--ai-audit` / `--no-ai-audit` | `False` (tắt) | Bật hoặc tắt Giai đoạn 4 (dùng Gemma 4 E2B hoặc Gemini API fallback thẩm định & đối chiếu mô hình; `--skip-audit` là bí danh của `--no-ai-audit`). |
+| `--audit-scope` | `uncertain` | Phạm vi Giai đoạn 4: `uncertain` (mặc định — lọc thông minh các ca bất đồng/mỉa mai/top like qua `_select_smart_audit_indices()`) hoặc `all` (toàn bộ bình luận hợp lệ). |
+| `--audit-limit` | `None` | Giới hạn số bình luận gửi AI thẩm định ở Giai đoạn 4 (`None` = chấm 100% tập đã chọn). |
+| `--max-comments` | `500` | Số bình luận tối đa thu thập qua Playwright Edge (gồm cả reply nếu bật). |
+| `--no-replies` / `--max-replies-per-comment` | `False` / `3` | Tắt thu thập bình luận trả lời (reply), hoặc giới hạn số reply tối đa dưới mỗi bình luận chính (mặc định `3`). |
+| `--browser-profile` / `--no-browser-profile` | `.browser_profile/tiktok_edge` | Tùy chỉnh thư mục lưu cookie/phiên trình duyệt Edge khi crawl, hoặc dùng `--no-browser-profile` để chạy phiên tạm không lưu cookie. |
+| `--deduplicate-stats` / `--include-duplicates` | `True` (bật) | Mặc định loại bình luận copy-paste trùng lặp (`is_duplicate=True`) khỏi bảng thống kê tỷ lệ `%`; truyền `--include-duplicates` để tính cả bình luận lặp. |
 | `--headless-crawl` / `--no-crawl-pause` | `False` / `False` | Ẩn trình duyệt hoặc bỏ qua bước dừng nhấn Enter (chú ý TikTok dễ hiện CAPTCHA nếu chạy headless). |
 | `--data-dir` / `--output` | `data` / `outputs` | Thư mục lưu dữ liệu thô thu thập và thư mục xuất kết quả. |
-| `--save-chart` | `None` | Đường dẫn lưu riêng thêm một bản sao của `dashboard_overview.png` (tùy chọn). |
+| `--save-chart` | `None` | Đường dẫn lưu riêng thêm tệp `dashboard.png` / bản sao biểu đồ tổng hợp (tùy chọn). |
 
 ---
 

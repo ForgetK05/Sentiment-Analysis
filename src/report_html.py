@@ -169,11 +169,37 @@ def _build_xray_items(
     audits: Sequence[Any],
 ) -> list[dict[str, Any]]:
     audit_map = {int(getattr(g, "comment_index", -1)): g for g in (audits or [])}
-    indexed_pairs = sorted(
-        enumerate(analyzed),
+    roots: list[tuple[int, Any]] = []
+    replies_by_parent: dict[str, list[tuple[int, Any]]] = {}
+    orphan_replies: list[tuple[int, Any]] = []
+    for index, comment in enumerate(analyzed):
+        parent_id = str(getattr(comment, "parent_comment_id", "") or "").strip()
+        is_reply = bool(getattr(comment, "is_reply", False)) or bool(parent_id)
+        if not is_reply:
+            roots.append((index, comment))
+        elif parent_id:
+            replies_by_parent.setdefault(parent_id, []).append((index, comment))
+        else:
+            orphan_replies.append((index, comment))
+
+    roots.sort(
         key=lambda pair: int(getattr(pair[1], "likes", 0) or 0),
         reverse=True,
     )
+    indexed_pairs: list[tuple[int, Any]] = []
+    for index, comment in roots:
+        indexed_pairs.append((index, comment))
+        comment_id = str(getattr(comment, "comment_id", "") or "").strip()
+        if comment_id:
+            indexed_pairs.extend(replies_by_parent.pop(comment_id, []))
+
+    for replies in replies_by_parent.values():
+        orphan_replies.extend(replies)
+    orphan_replies.sort(
+        key=lambda pair: int(getattr(pair[1], "likes", 0) or 0),
+        reverse=True,
+    )
+    indexed_pairs.extend(orphan_replies)
 
     model_fields: tuple[tuple[str, str], ...] = (
         ("CNB (Generative)", "pred_cnb"),

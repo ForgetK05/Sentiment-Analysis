@@ -90,6 +90,20 @@ _COMMENT_CSV_COLUMNS: tuple[str, ...] = (
     "comment",
     "comment_id",
     "is_reply",
+    "reply_id",
+    "parent_comment_id",
+    "username",
+    "nickname",
+    "likes",
+    "reply_count",
+    "created_at",
+    "post_url",
+)
+
+_NORMALIZED_COMMENT_COLUMNS: tuple[str, ...] = (
+    "comment",
+    "comment_id",
+    "is_reply",
     "parent_comment_id",
     "reply_to_comment_id",
     "reply_to_username",
@@ -1235,10 +1249,63 @@ def _build_photo_bundle(
     return bundle
 
 
+def _sort_comment_rows_by_likes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sắp xếp bình luận gốc giảm dần theo likes và giữ các phản hồi ngay dưới bình luận cha."""
+    roots: list[dict[str, Any]] = []
+    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    orphan_replies: list[dict[str, Any]] = []
+
+    for row in rows:
+        parent_id = _clean_id(row.get("parent_comment_id"))
+        is_reply = _parse_bool(row.get("is_reply")) or bool(parent_id)
+        if not is_reply:
+            roots.append(row)
+        elif parent_id:
+            replies_by_parent.setdefault(parent_id, []).append(row)
+        else:
+            orphan_replies.append(row)
+
+    def like_count(row: dict[str, Any]) -> int:
+        try:
+            val = row.get("likes")
+            if val is None or val == "":
+                return 0
+            return int(float(val))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    roots.sort(key=like_count, reverse=True)
+
+    ordered: list[dict[str, Any]] = []
+    for root in roots:
+        ordered.append(root)
+        comment_id = _clean_id(root.get("comment_id"))
+        if comment_id:
+            ordered.extend(replies_by_parent.pop(comment_id, []))
+
+    for replies in replies_by_parent.values():
+        orphan_replies.extend(replies)
+    orphan_replies.sort(key=like_count, reverse=True)
+    ordered.extend(orphan_replies)
+    return ordered
+
+
 def _write_comments_csv(rows: list[dict[str, Any]], out_path: Path) -> str:
-    """Xuất danh sách bình luận ra file CSV chuẩn utf-8-sig."""
+    """Sắp xếp bình luận theo likes, gom phản hồi theo bình luận cha và xuất CSV chuẩn utf-8-sig."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(rows, columns=list(_COMMENT_CSV_COLUMNS))
+    export_rows: list[dict[str, Any]] = []
+    for row in _sort_comment_rows_by_likes(rows):
+        export_row = dict(row)
+        parent_id = _clean_id(row.get("parent_comment_id"))
+        is_reply = _parse_bool(row.get("is_reply")) or bool(parent_id)
+        export_row["is_reply"] = is_reply
+        export_row["reply_id"] = _clean_id(row.get("comment_id")) if is_reply else ""
+        export_row["parent_comment_id"] = parent_id if is_reply else ""
+        if is_reply:
+            export_row["comment_id"] = ""
+        export_rows.append(export_row)
+
+    df = pd.DataFrame(export_rows, columns=list(_COMMENT_CSV_COLUMNS))
     df.to_csv(out_path, index=False, encoding="utf-8-sig")
     return str(out_path)
 
@@ -1753,7 +1820,46 @@ def crawl_tiktok_comments(
 
 def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
     """Chuẩn hóa DataFrame bình luận và giữ lại các cột metadata quan trọng."""
-    out = df.copy()
+    out = df.reset_index(drop=True)
+    if "reply_id" in out.columns:
+        if "comment_id" not in out.columns:
+            out["comment_id"] = ""
+        if "is_reply" not in out.columns:
+            out["is_reply"] = False
+
+        has_parent_ids = "parent_comment_id" in out.columns
+        if not has_parent_ids:
+            out["parent_comment_id"] = ""
+        else:
+            out["parent_comment_id"] = (
+                out["parent_comment_id"].fillna("").astype(str).map(_clean_id)
+            )
+
+        reply_ids = out["reply_id"].fillna("").astype(str).map(_clean_id)
+        out["comment_id"] = out["comment_id"].fillna("").astype(str).map(_clean_id)
+        out["is_reply"] = out["is_reply"].map(_parse_bool)
+
+        current_parent_id = ""
+        for index in out.index:
+            rid = reply_ids.at[index]
+            is_rep = bool(rid) or bool(out.at[index, "is_reply"])
+            if rid:
+                out.at[index, "comment_id"] = rid
+            if is_rep:
+                out.at[index, "is_reply"] = True
+                if not has_parent_ids:
+                    out.at[index, "parent_comment_id"] = current_parent_id
+                else:
+                    out.at[index, "parent_comment_id"] = _clean_id(
+                        out.at[index, "parent_comment_id"]
+                    )
+            else:
+                if not has_parent_ids:
+                    out.at[index, "parent_comment_id"] = ""
+                current_parent_id = _clean_id(out.at[index, "comment_id"])
+
+        out = out.drop(columns=["reply_id"])
+
     out["comment"] = out[comment_col].fillna("").astype(str).str.strip()
     out = out[out["comment"] != ""].reset_index(drop=True)
 
@@ -1780,13 +1886,14 @@ def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
         else:
             out[col] = out[col].fillna("").astype(str)
 
-    ordered = list(_COMMENT_CSV_COLUMNS)
+    ordered = list(_NORMALIZED_COMMENT_COLUMNS)
     extra_cols = [c for c in out.columns if c not in ordered and c != comment_col]
     return out[ordered + extra_cols]
 
 
 _TABULAR_ID_DTYPES: dict[str, Any] = {
     "comment_id": str,
+    "reply_id": str,
     "parent_comment_id": str,
     "reply_to_comment_id": str,
     "reply_to_username": str,

@@ -108,7 +108,7 @@ FINAL_COLUMN_HEADERS: dict[str, str] = {
 _DETAILED_CORE_COLUMNS: tuple[str, ...] = (
     "stt",
     "comment_id",
-    "parent_comment_id",
+    "reply_id",
     "username",
     "nickname",
     "likes",
@@ -165,7 +165,7 @@ _DETAILED_GEMMA_COLUMNS: tuple[str, ...] = (
 DETAILED_COLUMN_HEADERS: dict[str, str] = {
     "stt": "stt\n(số thứ tự)",
     "comment_id": "comment_id\n(mã bình luận)",
-    "parent_comment_id": "parent_comment_id\n(mã bình luận gốc)",
+    "reply_id": "reply_id\n(mã trả lời)",
     "username": "username\n(tài khoản)",
     "nickname": "nickname\n(tên hiển thị)",
     "likes": "likes\n(lượt thích)",
@@ -299,16 +299,40 @@ def _parse_bool_flag(val: Any) -> bool:
 
 
 def _sort_rows_by_likes_desc(norm_rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sắp xếp ổn định theo likes giảm dần để final_results.csv và detailed_model_outputs.csv khớp 1-1 theo STT."""
-    return sorted(
-        norm_rows,
-        key=lambda r: _safe_int(r.get("likes"), 0),
-        reverse=True,
-    )
+    """Sắp xếp ổn định bình luận chính theo likes giảm dần; nhóm các trả lời ngay sau bình luận cha."""
+    roots: list[dict[str, Any]] = []
+    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    orphan_replies: list[dict[str, Any]] = []
+
+    for row in norm_rows:
+        parent_id = str(row.get("parent_comment_id") or "").strip()
+        is_reply = _parse_bool_flag(row.get("is_reply", False)) or bool(parent_id)
+        if not is_reply:
+            roots.append(row)
+            continue
+        if parent_id:
+            replies_by_parent.setdefault(parent_id, []).append(row)
+        else:
+            orphan_replies.append(row)
+
+    roots.sort(key=lambda row: _safe_int(row.get("likes"), 0), reverse=True)
+
+    ordered: list[dict[str, Any]] = []
+    for root in roots:
+        ordered.append(root)
+        comment_id = str(root.get("comment_id") or "").strip()
+        if comment_id:
+            ordered.extend(replies_by_parent.pop(comment_id, []))
+
+    for replies in replies_by_parent.values():
+        orphan_replies.extend(replies)
+    orphan_replies.sort(key=lambda row: _safe_int(row.get("likes"), 0), reverse=True)
+    ordered.extend(orphan_replies)
+    return ordered
 
 
 def format_final_results_df(clean_rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
-    """Tạo DataFrame `final_results.csv` (tiêu đề song ngữ 2 dòng Anh–Việt, 12 cột lõi hoặc 16 cột khi bật AI Audit, sắp theo lượt thích giảm dần)."""
+    """Tạo DataFrame `final_results.csv` (tiêu đề song ngữ 2 dòng Anh–Việt, 12 cột lõi hoặc 16 cột khi bật AI Audit; sắp xếp bình luận chính theo lượt thích giảm dần và nhóm trả lời ngay bên dưới bình luận cha)."""
     norm_rows = _sort_rows_by_likes_desc([_strip_row_keys(r) for r in clean_rows])
     has_gemma = _has_gemma_audit_rows(norm_rows)
 
@@ -351,7 +375,7 @@ def format_final_results_df(clean_rows: Sequence[dict[str, Any]]) -> pd.DataFram
 
 
 def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
-    """Tạo bảng `detailed_model_outputs.csv` (tiêu đề song ngữ 2 dòng Anh–Việt, đồng bộ STT & likes giảm dần với final_results.csv)."""
+    """Tạo bảng `detailed_model_outputs.csv` (tiêu đề song ngữ 2 dòng Anh–Việt; đồng bộ STT, sắp xếp bình luận chính theo likes giảm dần và nhóm trả lời ngay bên dưới bình luận cha giống final_results.csv)."""
     norm_rows = _sort_rows_by_likes_desc([_strip_row_keys(r) for r in clean_rows])
     has_gemma = _has_gemma_audit_rows(norm_rows)
 
@@ -400,6 +424,12 @@ def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.
     for stt, r in enumerate(norm_rows, start=1):
         row_copy = dict(r)
         row_copy["stt"] = stt
+        is_reply = _parse_bool_flag(row_copy.get("is_reply", False)) or bool(
+            str(row_copy.get("parent_comment_id") or "").strip()
+        )
+        row_copy["reply_id"] = row_copy.get("comment_id", "") if is_reply else ""
+        if is_reply:
+            row_copy["comment_id"] = ""
         row_copy["likes"] = _safe_int(row_copy.get("likes"), 0)
 
         lang_raw = str(row_copy.get("language", "")).strip().lower()
