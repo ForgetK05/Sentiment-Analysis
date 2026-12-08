@@ -11,3 +11,4 @@ models/classical_ml/*/*.joblib
 data/
 outputs/
 *.docx
+/AI_Local
