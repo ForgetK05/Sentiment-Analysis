@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import gc
 import json
 import re
@@ -279,10 +280,13 @@ class MediaAnalyzer:
         ollama_url: str = DEFAULT_OLLAMA_URL,
         model_name: str | None = None,
         whisper_model: str = "small",
-        whisper_device: str = "cpu",
-        whisper_compute_type: str = "int8",
+        whisper_device: str = "auto",
+        whisper_compute_type: str | None = None,
+        whisper_beam_size: int = 2,
         max_frames: int = 8,
         image_size: int = 768,
+        video_frame_size: int = 512,
+        video_jpeg_quality: int = 80,
         temperature: float = 0.1,
         num_ctx: int = 16384,
         repeat_penalty: float = 1.1,
@@ -292,8 +296,9 @@ class MediaAnalyzer:
         gemini_model: str | None = None,
         gemini_api_key: str | None = None,
         env_path: str | Path | None = None,
+        llm_client: LLMClient | None = None,
     ) -> None:
-        self.llm_client = LLMClient(
+        self.llm_client = llm_client or LLMClient(
             ollama_url=ollama_url,
             model_name=model_name,
             gemini_model=gemini_model,
@@ -306,10 +311,15 @@ class MediaAnalyzer:
         )
         self.ollama_url = self.llm_client.ollama_url
         self.whisper_model = whisper_model
-        self.whisper_device = whisper_device
-        self.whisper_compute_type = whisper_compute_type
+        self.whisper_device = str(whisper_device or "auto").strip().lower()
+        self.whisper_compute_type = (
+            str(whisper_compute_type).strip().lower() if whisper_compute_type else None
+        )
+        self.whisper_beam_size = max(1, int(whisper_beam_size))
         self.max_frames = max(1, int(max_frames))
         self.image_size = max(128, int(image_size))
+        self.video_frame_size = max(128, int(video_frame_size))
+        self.video_jpeg_quality = min(95, max(50, int(video_jpeg_quality)))
         self.temperature = float(temperature)
         self.num_ctx = max(2048, int(num_ctx))
         self.repeat_penalty = float(repeat_penalty)
@@ -317,6 +327,7 @@ class MediaAnalyzer:
         self.two_pass_batch_size = max(1, int(two_pass_batch_size))
         self.timeout = timeout
         self._whisper: Any = None
+        self._whisper_active_device: tuple[str, str] | None = None
 
     @property
     def active_provider(self) -> str:
@@ -371,11 +382,15 @@ class MediaAnalyzer:
         frame: np.ndarray,
         max_side: int,
         label: str | None = None,
+        jpeg_quality: int = 90,
+        already_resized: bool = False,
     ) -> str:
-        resized = self._resize_frame_bgr(frame, max_side)
+        resized = frame if already_resized else self._resize_frame_bgr(frame, max_side)
         if label:
             resized = self._stamp_frame_label(resized, label)
-        ok, buffer = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        ok, buffer = cv2.imencode(
+            ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+        )
         if not ok:
             raise ValueError("Không thể mã hóa khung hình sang định dạng JPEG.")
         return base64.b64encode(buffer.tobytes()).decode("utf-8")
@@ -393,17 +408,19 @@ class MediaAnalyzer:
         frame = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError(f"Không thể giải mã nội dung file ảnh: {path}")
-        return self._encode_frame_bgr(frame, self.image_size, label=label)
+        return self._encode_frame_bgr(frame, self.image_size, label=label, jpeg_quality=90)
 
     def _read_video_sequential_safe(
         self,
         path: Path,
         fps: float,
+        max_side: int | None = None,
     ) -> list[tuple[int, np.ndarray]]:
         """Đọc tuần tự và resize ngay từng frame để chống tràn RAM với video VFR hoặc thiếu metadata."""
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
             return []
+        target_side = max_side if max_side is not None else min(self.video_frame_size, self.image_size)
         sampled: list[tuple[int, np.ndarray]] = []
         stride = 15
         frame_idx = 0
@@ -419,7 +436,7 @@ class MediaAnalyzer:
                         if (pos_msec > 0.0 or frame_idx == 0)
                         else int(round(frame_idx / fps))
                     )
-                    sampled.append((sec, self._resize_frame_bgr(frame, self.image_size)))
+                    sampled.append((sec, self._resize_frame_bgr(frame, target_side)))
                     if len(sampled) > 64:
                         sampled = sampled[::2]
                         stride *= 2
@@ -427,6 +444,44 @@ class MediaAnalyzer:
         finally:
             cap.release()
         return sampled
+
+    @staticmethod
+    def _filter_video_frames(
+        sampled_pairs: list[tuple[int, np.ndarray]],
+        blank_mean_threshold: float = 12.0,
+        dup_l1_threshold: float = 3.5,
+    ) -> list[tuple[int, np.ndarray]]:
+        """Loại bỏ frame tối đen hoàn toàn và frame trùng lặp liên tiếp, giữ tối thiểu 2 frame nếu video tĩnh."""
+        if not sampled_pairs:
+            return []
+
+        thumbs: list[tuple[int, np.ndarray, np.ndarray, float]] = []
+        for sec, frame in sampled_pairs:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+            mean_val = float(small.mean())
+            thumbs.append((sec, frame, small.astype(np.float32), mean_val))
+
+        non_blank = [t for t in thumbs if t[3] >= blank_mean_threshold]
+        if not non_blank:
+            # Video quá tối: giữ lại tối đa 2 khung hình sáng nhất để không bị lỗi rỗng
+            brightest = sorted(thumbs, key=lambda t: t[3], reverse=True)[: min(2, len(thumbs))]
+            return [(t[0], t[1]) for t in brightest]
+
+        kept_indices: list[int] = [0]
+        last_small = non_blank[0][2]
+        for idx in range(1, len(non_blank)):
+            cur_small = non_blank[idx][2]
+            l1_diff = float(np.mean(np.abs(cur_small - last_small)))
+            if l1_diff >= dup_l1_threshold:
+                kept_indices.append(idx)
+                last_small = cur_small
+
+        min_keep = min(2, len(non_blank))
+        if len(kept_indices) < min_keep and (len(non_blank) - 1) not in kept_indices:
+            kept_indices.append(len(non_blank) - 1)
+
+        return [(non_blank[i][0], non_blank[i][1]) for i in kept_indices]
 
     def extract_video_frames(self, video_path: str | Path) -> list[str]:
         path = Path(video_path)
@@ -437,6 +492,7 @@ class MediaAnalyzer:
         if not cap.isOpened():
             raise ValueError(f"Không thể mở file video: {path}")
 
+        video_side = min(self.video_frame_size, self.image_size)
         sampled_pairs: list[tuple[int, np.ndarray]] = []
         fps = 30.0
         try:
@@ -468,13 +524,13 @@ class MediaAnalyzer:
                             if (pos_msec > 0.0 or idx == 0)
                             else int(round(idx / fps))
                         )
-                        sampled_pairs.append((sec, self._resize_frame_bgr(frame, self.image_size)))
+                        sampled_pairs.append((sec, self._resize_frame_bgr(frame, video_side)))
         finally:
             cap.release()
 
         # Fallback an toàn nếu thiếu total_frames hoặc video VFR seek thất bại
         if len(sampled_pairs) < min(2, self.max_frames):
-            seq_pairs = self._read_video_sequential_safe(path, fps=fps)
+            seq_pairs = self._read_video_sequential_safe(path, fps=fps, max_side=video_side)
             if seq_pairs:
                 if len(seq_pairs) <= self.max_frames:
                     sampled_pairs = seq_pairs
@@ -490,10 +546,20 @@ class MediaAnalyzer:
         if not sampled_pairs:
             raise ValueError(f"Video không có khung hình hợp lệ: {path}")
 
+        filtered_pairs = self._filter_video_frames(sampled_pairs)
+
         frames_b64: list[str] = []
-        for i, (sec, resized) in enumerate(sampled_pairs, start=1):
+        for i, (sec, resized) in enumerate(filtered_pairs, start=1):
             label = f"F{i} {sec // 60:02d}:{sec % 60:02d}"
-            frames_b64.append(self._encode_frame_bgr(resized, self.image_size, label=label))
+            frames_b64.append(
+                self._encode_frame_bgr(
+                    resized,
+                    video_side,
+                    label=label,
+                    jpeg_quality=self.video_jpeg_quality,
+                    already_resized=True,
+                )
+            )
         return frames_b64
 
     def _decode_audio_16k_mono(self, video_path: str | Path) -> tuple[bool, np.ndarray]:
@@ -536,6 +602,46 @@ class MediaAnalyzer:
         audio = np.clip(audio, -1.0, 1.0)
         return True, np.ascontiguousarray(audio, dtype=np.float32)
 
+    def _resolve_whisper_target(self) -> tuple[str, str]:
+        """Chọn device và compute_type tối ưu cho Whisper (CUDA >= 3GB VRAM hoặc CPU int8)."""
+        req_dev = self.whisper_device or "auto"
+        req_comp = self.whisper_compute_type
+
+        if req_dev == "auto":
+            try:
+                from src.runtime_profile import detect_runtime_profile
+
+                profile = detect_runtime_profile(requested_device="auto")
+                if profile.accelerator == "cuda" and float(profile.gpu_vram_gb or 0.0) >= 3.0:
+                    comp = (
+                        req_comp
+                        if req_comp and req_comp != "auto"
+                        else (profile.whisper_compute_type or ("float16" if profile.gpu_vram_gb >= 6.0 else "int8_float16"))
+                    )
+                    return "cuda", comp
+                return "cpu", (req_comp if req_comp and req_comp != "auto" else "int8")
+            except Exception:
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        _, total_b = torch.cuda.mem_get_info()
+                        vram_gb = float(total_b) / (1024 ** 3)
+                        if vram_gb >= 3.0:
+                            comp = (
+                                req_comp
+                                if req_comp and req_comp != "auto"
+                                else ("float16" if vram_gb >= 6.0 else "int8_float16")
+                            )
+                            return "cuda", comp
+                except Exception:
+                    pass
+                return "cpu", (req_comp if req_comp and req_comp != "auto" else "int8")
+
+        if req_dev == "cuda":
+            return "cuda", (req_comp if req_comp and req_comp != "auto" else "int8_float16")
+        return req_dev, (req_comp if req_comp and req_comp != "auto" else "int8")
+
     def transcribe_audio(
         self,
         video_path: str | Path,
@@ -555,27 +661,27 @@ class MediaAnalyzer:
             print("[Cảnh báo] Chưa cài `faster-whisper`. Hệ thống chỉ phân tích phần hình ảnh.")
             return True, ""
 
-        try:
-            if self._whisper is None:
+        clean_prompt = _clean_whisper_prompt(initial_prompt or "")
+        transcribe_kwargs: dict[str, Any] = {
+            "vad_filter": True,
+            "beam_size": self.whisper_beam_size,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.4,
+        }
+        if language:
+            transcribe_kwargs["language"] = language
+        if clean_prompt:
+            transcribe_kwargs["initial_prompt"] = clean_prompt
+
+        def _run_whisper_once(dev: str, comp: str) -> str:
+            if self._whisper is None or self._whisper_active_device != (dev, comp):
                 self._whisper = WhisperModel(
                     self.whisper_model,
-                    device=self.whisper_device,
-                    compute_type=self.whisper_compute_type,
+                    device=dev,
+                    compute_type=comp,
                 )
-
-            clean_prompt = _clean_whisper_prompt(initial_prompt or "")
-            transcribe_kwargs: dict[str, Any] = {
-                "vad_filter": True,
-                "beam_size": 5,
-                "condition_on_previous_text": False,
-                "no_speech_threshold": 0.6,
-                "compression_ratio_threshold": 2.4,
-            }
-            if language:
-                transcribe_kwargs["language"] = language
-            if clean_prompt:
-                transcribe_kwargs["initial_prompt"] = clean_prompt
-
+                self._whisper_active_device = (dev, comp)
             segments, _ = self._whisper.transcribe(audio, **transcribe_kwargs)
             lines: list[str] = []
             for seg in segments:
@@ -584,9 +690,30 @@ class MediaAnalyzer:
                     s_m, s_s = divmod(int(seg.start), 60)
                     e_m, e_s = divmod(int(seg.end), 60)
                     lines.append(f"[{s_m:02d}:{s_s:02d}-{e_m:02d}:{e_s:02d}] {text}")
-            transcript = "\n".join(lines).strip()
+            return "\n".join(lines).strip()
+
+        target_device, target_compute = self._resolve_whisper_target()
+        try:
+            transcript = _run_whisper_once(target_device, target_compute)
             return True, transcript
         except Exception as exc:
+            if target_device != "cpu":
+                print(
+                    f"[Cảnh báo] Whisper trên {target_device} ({target_compute}) gặp lỗi ({exc}); "
+                    "tự động chuyển về CPU (int8)..."
+                )
+                self._whisper = None
+                self._whisper_active_device = None
+                gc.collect()
+                try:
+                    transcript = _run_whisper_once("cpu", "int8")
+                    return True, transcript
+                except Exception as cpu_exc:
+                    print(
+                        f"[Cảnh báo] Lỗi khi nhận dạng giọng nói trên CPU ({cpu_exc}). "
+                        "Tiếp tục phân tích hình ảnh."
+                    )
+                    return True, ""
             print(f"[Cảnh báo] Lỗi khi nhận dạng giọng nói ({exc}). Tiếp tục phân tích hình ảnh.")
             return True, ""
 
@@ -736,6 +863,7 @@ class MediaAnalyzer:
         """Giải phóng Faster-Whisper khỏi RAM trước khi nạp PhoBERT/ViSoBERT."""
         if self._whisper is not None:
             self._whisper = None
+            self._whisper_active_device = None
             gc.collect()
 
     def unload_ollama_model(self) -> None:
@@ -859,14 +987,20 @@ class MediaAnalyzer:
 
         if media_type == "video":
             video_path = all_paths[0]
-            images_b64 = self.extract_video_frames(video_path)
             if enable_audio:
                 whisper_prompt = caption.strip() if caption.strip() else None
-                has_audio, transcript = self.transcribe_audio(
-                    video_path,
-                    language=language,
-                    initial_prompt=whisper_prompt,
-                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_frames = pool.submit(self.extract_video_frames, video_path)
+                    fut_audio = pool.submit(
+                        self.transcribe_audio,
+                        video_path,
+                        language=language,
+                        initial_prompt=whisper_prompt,
+                    )
+                    images_b64 = fut_frames.result()
+                    has_audio, transcript = fut_audio.result()
+            else:
+                images_b64 = self.extract_video_frames(video_path)
             num_frames_used = len(images_b64)
         else:
             total = len(all_paths)

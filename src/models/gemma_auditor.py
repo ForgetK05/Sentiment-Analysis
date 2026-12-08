@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -10,9 +15,9 @@ import numpy as np
 from sklearn.metrics import cohen_kappa_score, f1_score
 from tqdm import tqdm
 
+import src.models.classical_ml as _classical_ml_mod
 from src.models.classical_ml import (
     CORE_EMOTION_MODEL_KEYS,
-    CORE_POLARITY_MODEL_KEYS,
     EMOTION_LABELS,
     EMOTION_MODEL_META,
     EMOTION_VI_MAP,
@@ -183,6 +188,115 @@ def _normalize_gemma_polarity(pol: str, is_sarcasm: bool) -> str:
     return pol
 
 
+_FALLBACK_CORE_POLARITY_MODEL_KEYS: tuple[str, ...] = (
+    "tfidf_lr",
+    "tfidf_ridge",
+    "tfidf_sgd",
+    "tfidf_svm",
+    "tfidf_nbsvm",
+    "ml_ensemble",
+)
+
+
+def _normalize_audit_text(item: AnalyzedComment) -> str:
+    """Chuẩn hóa văn bản sạch để khử trùng lặp và tạo khóa cache ổn định."""
+    base = str(getattr(item, "cleaned_text", "") or "").strip()
+    if not base:
+        base = str(getattr(item, "original_text", "") or "").strip()
+    return " ".join(base.lower().split())
+
+
+def _resolve_audit_cache_file(cache_path: str | Path | None) -> Path | None:
+    if cache_path is None or not str(cache_path).strip():
+        return None
+    p = Path(cache_path)
+    if p.is_dir() or p.suffix.lower() != ".json":
+        return p / "audit_cache.json"
+    return p
+
+
+def _load_audit_cache(cache_file: Path | None) -> dict[str, dict[str, Any]]:
+    if cache_file is None or not cache_file.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    valid: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        is_sarcasm = bool(v.get("gemma_is_sarcasm", False))
+        pol = _normalize_gemma_polarity(str(v.get("gemma_polarity", "NEU")), is_sarcasm)
+        emo = str(v.get("gemma_emotion", "Other")).strip()
+        if emo not in EMOTION_LABELS:
+            emo = "Other"
+        valid[k] = {
+            "gemma_polarity": pol,
+            "gemma_emotion": emo,
+            "gemma_is_sarcasm": is_sarcasm,
+            "gemma_reason": str(v.get("gemma_reason", "")).strip(),
+        }
+    return valid
+
+
+def _save_audit_cache_atomic(
+    cache_file: Path,
+    new_entries: dict[str, dict[str, Any]],
+) -> None:
+    """Gộp và ghi tệp audit_cache.json theo cơ chế atomic replace."""
+    if not new_entries:
+        return
+    merged = _load_audit_cache(cache_file)
+    merged.update(new_entries)
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cache_file.parent),
+            prefix=f".{cache_file.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_path = Path(tmp_f.name)
+            json.dump(merged, tmp_f, ensure_ascii=False, indent=2)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_path, cache_file)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _is_reference_model_row(row: dict[str, Any]) -> bool:
+    return (
+        row.get("tier") == "reference"
+        or row.get("model_key") in {"gemma4", "gemma4_emo"}
+        or "thẩm định ngữ cảnh" in str(row.get("model", "")).lower()
+    )
+
+
+def _row_agreement_pct(row: dict[str, Any]) -> float | None:
+    val = row.get("agreement_vs_ai_pct")
+    if val is None:
+        val = row.get("agreement_vs_gemma_pct")
+    return float(val) if val is not None else None
+
+
+def _row_macro_f1(row: dict[str, Any]) -> float | None:
+    val = row.get("macro_f1_vs_ai")
+    if val is None:
+        val = row.get("macro_f1_vs_gemma")
+    return float(val) if val is not None else None
+
+
 class GemmaAuditor:
     """Giai đoạn 4 (AI Đầu ra): Tự động dùng Gemma 4 (Local) hoặc Gemini API thẩm định thực tế & so sánh mô hình."""
 
@@ -196,8 +310,9 @@ class GemmaAuditor:
         gemini_model: str | None = None,
         gemini_api_key: str | None = None,
         env_path: str | Path | None = None,
+        llm_client: LLMClient | None = None,
     ) -> None:
-        self.llm_client = LLMClient(
+        self.llm_client = llm_client or LLMClient(
             ollama_url=ollama_url,
             model_name=model_name,
             gemini_model=gemini_model,
@@ -319,18 +434,21 @@ class GemmaAuditor:
         audit_limit: int | None = None,
         audit_scope: str = "all",
         show_progress: bool = True,
+        cache_path: str | Path | None = None,
+        use_cache: bool = True,
     ) -> list[GemmaAuditItem]:
-        """Dùng Gemma 4 E2B đánh giá thực tế bình luận hợp lệ (all hoặc chỉ needs_audit)."""
+        """Dùng LLM (Local Gemma 4 hoặc Gemini API) thẩm định bình luận với dedup, cache đĩa và batch song song."""
         total = len(analyzed)
         if total == 0:
             return []
 
-        ok, reason = self.check_ready()
-        if not ok:
-            print(f"[Cảnh báo Giai đoạn 4] {reason}")
-            return []
-        if self.llm_client.fallback_used:
-            print(f"[Giai đoạn 4 — Auto AI] {reason}")
+        if not getattr(self.llm_client, "_resolved", False):
+            ok, reason = self.check_ready()
+            if not ok:
+                print(f"[Cảnh báo Giai đoạn 4] {reason}")
+                return []
+            if self.llm_client.fallback_used:
+                print(f"[Giai đoạn 4 — Auto AI] {reason}")
 
         scope_norm = str(audit_scope or "all").strip().lower()
         if scope_norm not in {"all", "uncertain"}:
@@ -357,19 +475,100 @@ class GemmaAuditor:
             target_indices = candidate_indices
 
         context_block = _format_video_context(media_result)
+        media_context_hash = hashlib.sha256(context_block.encode("utf-8")).hexdigest()
+        active_model = str(self.llm_client.model_name or "")
+
+        # Khử trùng lặp theo cleaned_text chuẩn hóa trước khi tra cache và gọi LLM
+        rep_groups: dict[int, list[int]] = {}
+        rep_by_norm: dict[str, int] = {}
+        rep_cache_keys: dict[int, str] = {}
+        for idx in target_indices:
+            norm_text = _normalize_audit_text(analyzed[idx])
+            existing_rep = rep_by_norm.get(norm_text)
+            if existing_rep is None:
+                rep_by_norm[norm_text] = idx
+                rep_groups[idx] = [idx]
+                key_raw = f"{norm_text}|{active_model}|{media_context_hash}"
+                rep_cache_keys[idx] = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()
+            else:
+                rep_groups[existing_rep].append(idx)
+
+        resolved_cache_file = _resolve_audit_cache_file(cache_path) if use_cache else None
+        disk_cache = _load_audit_cache(resolved_cache_file) if resolved_cache_file is not None else {}
+
+        raw_rep_results: dict[int, dict[str, Any]] = {}
+        miss_pairs: list[tuple[int, AnalyzedComment]] = []
+        for rep_idx in rep_groups:
+            c_key = rep_cache_keys[rep_idx]
+            cached = disk_cache.get(c_key) if use_cache else None
+            if cached is not None:
+                raw_rep_results[rep_idx] = cached
+            else:
+                miss_pairs.append((rep_idx, analyzed[rep_idx]))
+
+        new_cache_entries: dict[str, dict[str, Any]] = {}
+        if miss_pairs:
+            chunks = [
+                miss_pairs[start : start + self.batch_size]
+                for start in range(0, len(miss_pairs), self.batch_size)
+            ]
+            is_gemini_remote = self.llm_client.active_provider in {"google", "gemini"}
+            max_workers = 4 if (is_gemini_remote and len(chunks) > 1) else 1
+
+            chunk_outputs: list[dict[int, dict[str, Any]]] = [{} for _ in chunks]
+            if max_workers > 1:
+                def _run_chunk_with_stagger(
+                    chunk_pos: int, chunk_items: list[tuple[int, AnalyzedComment]]
+                ) -> dict[int, dict[str, Any]]:
+                    if 0 < chunk_pos < max_workers:
+                        time.sleep(0.15 * chunk_pos)
+                    return self._audit_chunk(chunk_items, context_block)
+
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    future_to_pos = {
+                        executor.submit(_run_chunk_with_stagger, pos, chunk): pos
+                        for pos, chunk in enumerate(chunks)
+                    }
+                    completed_iter = as_completed(future_to_pos)
+                    if show_progress:
+                        completed_iter = tqdm(
+                            completed_iter,
+                            total=len(chunks),
+                            desc=f"{self.display_name} thẩm định thực tế",
+                            unit="batch",
+                        )
+                    for fut in completed_iter:
+                        pos = future_to_pos[fut]
+                        try:
+                            chunk_outputs[pos] = fut.result()
+                        except Exception as exc:
+                            print(f"[Cảnh báo] Lỗi batch #{pos} của {self.display_name}: {exc}")
+                            chunk_outputs[pos] = {}
+            else:
+                seq_iter = (
+                    tqdm(chunks, desc=f"{self.display_name} thẩm định thực tế", unit="batch")
+                    if show_progress
+                    else chunks
+                )
+                for pos, chunk in enumerate(seq_iter):
+                    chunk_outputs[pos] = self._audit_chunk(chunk, context_block)
+
+            for part in chunk_outputs:
+                for rep_idx, res in part.items():
+                    raw_rep_results[rep_idx] = res
+                    c_key = rep_cache_keys.get(rep_idx)
+                    if c_key:
+                        new_cache_entries[c_key] = res
+
+        if resolved_cache_file is not None and new_cache_entries:
+            _save_audit_cache_atomic(resolved_cache_file, new_cache_entries)
+
         raw_results: dict[int, dict[str, Any]] = {}
-
-        batch_starts = range(0, len(target_indices), self.batch_size)
-        iterator = (
-            tqdm(batch_starts, desc=f"{self.display_name} thẩm định thực tế", unit="batch")
-            if show_progress
-            else batch_starts
-        )
-
-        for start in iterator:
-            batch_ids = target_indices[start : start + self.batch_size]
-            chunk_pairs = [(idx, analyzed[idx]) for idx in batch_ids]
-            raw_results.update(self._audit_chunk(chunk_pairs, context_block))
+        for rep_idx, group_indices in rep_groups.items():
+            res = raw_rep_results.get(rep_idx)
+            if res is not None:
+                for target_idx in group_indices:
+                    raw_results[target_idx] = res
 
         audits: list[GemmaAuditItem] = []
         for idx, item in enumerate(analyzed):
@@ -444,16 +643,29 @@ class GemmaAuditor:
             if not g.gemma_agrees_polarity
         ][:12]
 
+        non_ref_rows = [r for r in model_comparison if not _is_reference_model_row(r)]
+        best_row = max(
+            non_ref_rows,
+            key=lambda r: (_row_agreement_pct(r) or 0.0, _row_macro_f1(r) or 0.0),
+            default={},
+        )
+        ref_names_lower = {
+            str(r.get("model", "")).strip().lower()
+            for r in model_comparison
+            if _is_reference_model_row(r) and str(r.get("model", "")).strip()
+        }
+        ref_names_lower.update({"gemma4", "gemma4_emo", self.display_name.strip().lower()})
+
         comp_summary = [
             {
                 "model": row["model"],
-                "agreement_pct": row.get("agreement_vs_gemma_pct"),
-                "macro_f1": row.get("macro_f1_vs_gemma"),
+                "agreement_pct": _row_agreement_pct(row),
+                "macro_f1": _row_macro_f1(row),
                 "pos_pct": row["pos_pct"],
                 "neg_pct": row["neg_pct"],
                 "neu_pct": row["neu_pct"],
             }
-            for row in model_comparison
+            for row in non_ref_rows
         ]
 
         prompt = (
@@ -463,7 +675,8 @@ class GemmaAuditor:
             f"MỘT SỐ CÂU HỆ THỐNG HYBRID LỆCH SO VỚI {self.display_name.upper()}:\n"
             f"{json.dumps(mismatches, ensure_ascii=False, indent=2)}\n\n"
             "Hãy đưa ra đánh giá tổng quan trung thực xem hệ thống ML/DL đã đánh giá đúng chưa, "
-            "mô hình nào khớp thực tế nhất, điểm mạnh và điểm yếu còn tồn tại."
+            "chọn `best_model` từ danh sách các mô hình trong thống kê trên (không chọn mô hình tham chiếu AI), "
+            "nêu điểm mạnh và điểm yếu còn tồn tại."
         )
 
         try:
@@ -477,18 +690,17 @@ class GemmaAuditor:
                 ],
                 VERDICT_SCHEMA,
             )
+            chosen_best = str(verdict.get("best_model") or "").strip()
+            chosen_lower = chosen_best.lower()
+            if (
+                not chosen_best
+                or chosen_lower in ref_names_lower
+                or "thẩm định ngữ cảnh" in chosen_lower
+                or "multimodal llm reference" in chosen_lower
+            ):
+                verdict["best_model"] = best_row.get("model", "Hybrid Ensemble")
         except Exception as exc:
-            best_row = max(
-                [
-                    r
-                    for r in model_comparison
-                    if r.get("tier") != "reference"
-                    and r.get("model_key") != "gemma4"
-                    and "Gemma 4" not in str(r.get("model", ""))
-                ],
-                key=lambda r: float(r.get("agreement_vs_gemma_pct") or 0.0),
-                default={},
-            )
+            best_agree = _row_agreement_pct(best_row)
             verdict = {
                 "accuracy_verdict": "Khá chính xác",
                 "best_model": best_row.get("model", "Hybrid Ensemble"),
@@ -497,7 +709,7 @@ class GemmaAuditor:
                 "summary_vi": (
                     f"Đã thẩm định {len(audited_pairs)} bình luận, tỷ lệ mỉa mai {sarcasm_rate}%. "
                     f"Mô hình khớp cao nhất: {best_row.get('model', 'N/A')} "
-                    f"({best_row.get('agreement_vs_gemma_pct', 'N/A')}%)."
+                    f"({best_agree if best_agree is not None else 'N/A'}%)."
                 ),
             }
 
@@ -514,7 +726,7 @@ def build_model_comparison(
     full_models: bool = False,
     ai_auditor_label: str = "Gemma 4 E2B",
 ) -> dict[str, Any]:
-    """Tạo bảng so sánh toàn diện 5 họ Classical ML, Lexicon, Deep Learning (nếu bật Hybrid) và Ensemble."""
+    """Tạo bảng so sánh toàn diện các mô hình Classical ML, Lexicon, Deep Learning (nếu bật Hybrid) và Ensemble."""
     total = len(analyzed)
     timings = timings or {}
     if total == 0:
@@ -529,7 +741,10 @@ def build_model_comparison(
     has_ml = any(
         bool(getattr(a, "pred_cnb", ""))
         or bool(getattr(a, "pred_lr", ""))
+        or bool(getattr(a, "pred_ridge", ""))
+        or bool(getattr(a, "pred_sgd", ""))
         or bool(getattr(a, "pred_svm", ""))
+        or bool(getattr(a, "pred_nbsvm", ""))
         or bool(getattr(a, "pred_nb", ""))
         or bool(getattr(a, "pred_ml_ensemble", ""))
         for a in analyzed
@@ -592,7 +807,10 @@ def build_model_comparison(
         "ml_ensemble": "pred_ml_ensemble",
     }
     full_pol_keys = tuple(pol_attr_by_key.keys())
-    selected_pol_keys = full_pol_keys if full_models else CORE_POLARITY_MODEL_KEYS
+    core_pol_keys = tuple(
+        getattr(_classical_ml_mod, "CORE_POLARITY_MODEL_KEYS", _FALLBACK_CORE_POLARITY_MODEL_KEYS)
+    )
+    selected_pol_keys = full_pol_keys if full_models else core_pol_keys
 
     polarity_rows: list[dict[str, Any]] = []
     if has_ml or has_dl:
@@ -632,9 +850,9 @@ def build_model_comparison(
                         ("phobert", "base", dl_pol_name, "Deep Learning", "pred_dl_primary", dl_pol_time),
                     ]
                 )
-            polarity_specs.append(("system_main", "system", "Hybrid Ensemble (Hệ thống chính)", "Hybrid ML + DL", "polarity_label", None))
+            polarity_specs.append(("system_main", "system", "Hybrid Ensemble (Hệ thống chính)", "Hybrid ML + DL", "polarity_label", timings.get("stage3_total_sec")))
         else:
-            polarity_specs.append(("system_main", "system", "ML Ensemble + Lexicon (Hệ thống chính)", "Classical ML Ensemble", "polarity_label", None))
+            polarity_specs.append(("system_main", "system", "ML Ensemble + Lexicon (Hệ thống chính)", "Classical ML Ensemble", "polarity_label", timings.get("stage3_total_sec")))
 
         for model_key, tier, display_name, family, attr, t_sec in polarity_specs:
             # Với các mô hình theo từng ngôn ngữ, chỉ đánh giá trên đúng tập bình luận của ngôn ngữ đó
@@ -672,7 +890,8 @@ def build_model_comparison(
             kappa: float | None = None
 
             if has_audit and audited_indices and audits:
-                aud_eval = [i for i in audited_indices if i in set(eval_indices)]
+                eval_set = set(eval_indices)
+                aud_eval = [i for i in audited_indices if i in eval_set]
                 if aud_eval:
                     y_true_sub = [audits[i].gemma_polarity for i in aud_eval]
                     y_pred_sub = [preds_all[i] for i in aud_eval]
@@ -711,9 +930,9 @@ def build_model_comparison(
                     "pos_pct": round(pos_cnt * 100.0 / sub_total, 2),
                     "neu_pct": round(neu_cnt * 100.0 / sub_total, 2),
                     "neg_pct": round(neg_cnt * 100.0 / sub_total, 2),
-                    "agreement_vs_gemma_pct": agreement_pct,
-                    "macro_f1_vs_gemma": macro_f1,
-                    "cohen_kappa_vs_gemma": kappa,
+                    "agreement_vs_ai_pct": agreement_pct,
+                    "macro_f1_vs_ai": macro_f1,
+                    "cohen_kappa_vs_ai": kappa,
                     "inference_time_sec": t_sec,
                 }
             )
@@ -736,9 +955,9 @@ def build_model_comparison(
                 "pos_pct": round(g_pos * 100.0 / n_aud, 2),
                 "neu_pct": round(g_neu * 100.0 / n_aud, 2),
                 "neg_pct": round(g_neg * 100.0 / n_aud, 2),
-                "agreement_vs_gemma_pct": 100.0,
-                "macro_f1_vs_gemma": 1.0,
-                "cohen_kappa_vs_gemma": 1.0,
+                "agreement_vs_ai_pct": 100.0,
+                "macro_f1_vs_ai": 1.0,
+                "cohen_kappa_vs_ai": 1.0,
                 "inference_time_sec": timings.get("gemma_audit_sec"),
             }
         )
@@ -793,6 +1012,7 @@ def build_model_comparison(
                 continue
             agreement_pct = None
             macro_f1 = None
+            kappa = None
             if has_audit and audited_indices:
                 sub_preds = [preds[i] for i in audited_indices]
                 matches = sum(1 for yt, yp in zip(gemma_emo_truth, sub_preds) if yt == yp)
@@ -809,14 +1029,22 @@ def build_model_comparison(
                     ),
                     4,
                 )
+                try:
+                    kappa_val = cohen_kappa_score(
+                        gemma_emo_truth, sub_preds, labels=list(EMOTION_LABELS)
+                    )
+                    kappa = 0.0 if np.isnan(kappa_val) else round(float(kappa_val), 4)
+                except Exception:
+                    kappa = None
             emotion_rows.append(
                 {
                     "model_key": model_key,
                     "tier": tier,
                     "model": display_name,
                     "family": family,
-                    "agreement_vs_gemma_pct": agreement_pct,
-                    "macro_f1_vs_gemma": macro_f1,
+                    "agreement_vs_ai_pct": agreement_pct,
+                    "macro_f1_vs_ai": macro_f1,
+                    "cohen_kappa_vs_ai": kappa,
                     "inference_time_sec": t_sec,
                 }
             )
@@ -827,8 +1055,9 @@ def build_model_comparison(
                 "tier": "reference",
                 "model": f"{ai_auditor_label} (Emotion)",
                 "family": "Multimodal LLM Reference",
-                "agreement_vs_gemma_pct": 100.0,
-                "macro_f1_vs_gemma": 1.0,
+                "agreement_vs_ai_pct": 100.0,
+                "macro_f1_vs_ai": 1.0,
+                "cohen_kappa_vs_ai": 1.0,
                 "inference_time_sec": timings.get("gemma_audit_sec"),
             }
         )

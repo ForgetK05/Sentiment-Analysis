@@ -17,11 +17,13 @@ from src.ingestion.tiktok_collector import (
     extract_post_id,
     load_comments_dataframe,
 )
+from src.models.classical_ml import CORE_EMOTION_MODEL_KEYS, CORE_POLARITY_MODEL_KEYS
 from src.models.gemma_auditor import GemmaAuditItem, GemmaAuditor, build_model_comparison
 from src.models.llm_client import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    LLMClient,
 )
 from src.models.media_context import IMAGE_EXTS, VIDEO_EXTS, MediaAnalysisResult, MediaAnalyzer
 from src.models.sentiment_engine import (
@@ -40,9 +42,15 @@ from src.preprocessing.text_cleaner import (
     extract_keywords_tfidf,
 )
 from src.report_html import generate_html_report
+from src.runtime_profile import (
+    RuntimeProfile,
+    apply_cpu_thread_settings,
+    detect_runtime_profile,
+)
 from src.visualization import (
     plot_models_dashboard,
     plot_overview_dashboard,
+    plot_sentiment_dashboard,
 )
 
 
@@ -66,69 +74,95 @@ FILTER_REASON_VI_MAP: dict[str, str] = {
 
 _FINAL_CORE_COLUMNS: tuple[str, ...] = (
     "stt",
-    "original_text",
-    "polarity_vi",
-    "polarity_confidence",
-    "emotion_vi",
-    "emotion_confidence",
-    "likes",
     "comment_type",
+    "comment_id",
+    "reply_id",
+    "parent_comment_id",
     "username",
+    "likes",
+    "reply_count",
     "language",
     "created_at",
-    "reply_count",
+    "comment",
+    "polarity",
+    "polarity_vi",
+    "polarity_score",
+    "polarity_confidence_pct",
+    "emotion",
+    "emotion_vi",
+    "emotion_confidence_pct",
+    "is_on_topic",
+    "context_relevance",
+    "needs_review",
 )
 
-_FINAL_GEMMA_COLUMNS: tuple[str, ...] = (
-    "gemma_polarity_vi",
-    "gemma_emotion_vi",
-    "gemma_is_sarcasm",
-    "gemma_reason",
+_FINAL_AI_COLUMNS: tuple[str, ...] = (
+    "ai_polarity",
+    "ai_polarity_vi",
+    "ai_emotion",
+    "ai_emotion_vi",
+    "ai_is_sarcasm",
+    "ai_agrees_polarity",
+    "ai_agrees_emotion",
+    "ai_reason",
 )
 
-FINAL_COLUMN_HEADERS: dict[str, str] = {
-    "stt": "stt\n(số thứ tự)",
-    "original_text": "original_text\n(nội dung bình luận)",
-    "polarity_vi": "polarity_vi\n(sắc thái)",
-    "polarity_confidence": "polarity_confidence\n(độ tự tin sắc thái %)",
-    "emotion_vi": "emotion_vi\n(cảm xúc)",
-    "emotion_confidence": "emotion_confidence\n(độ tự tin cảm xúc %)",
-    "gemma_polarity_vi": "gemma_polarity_vi\n(sắc thái gemma)",
-    "gemma_emotion_vi": "gemma_emotion_vi\n(cảm xúc gemma)",
-    "gemma_is_sarcasm": "gemma_is_sarcasm\n(nói mỉa theo gemma)",
-    "gemma_reason": "gemma_reason\n(lý do gemma giải thích)",
-    "likes": "likes\n(lượt thích)",
-    "comment_type": "comment_type\n(loại bình luận)",
-    "username": "username\n(tài khoản)",
-    "language": "language\n(ngôn ngữ)",
-    "created_at": "created_at\n(thời gian đăng)",
-    "reply_count": "reply_count\n(số phản hồi)",
+_POLARITY_KEY_TO_COL: dict[str, str] = {
+    "tfidf_nb": "pred_nb",
+    "tfidf_cnb": "pred_cnb",
+    "tfidf_lr": "pred_lr",
+    "tfidf_ridge": "pred_ridge",
+    "tfidf_sgd": "pred_sgd",
+    "tfidf_svm": "pred_svm",
+    "tfidf_nbsvm": "pred_nbsvm",
+    "tfidf_rbf_svm": "pred_rbf_svm",
+    "tfidf_rf": "pred_rf",
+    "tfidf_tree": "pred_tree",
+    "ml_ensemble": "pred_ml_ensemble",
+}
+
+_EMOTION_KEY_TO_COL: dict[str, str] = {
+    "emo_cnb": "pred_emo_cnb",
+    "emo_lr": "pred_emo_lr",
+    "emo_ridge": "pred_emo_ridge",
+    "emo_svm": "pred_emo_svm",
+    "emo_nbsvm": "pred_emo_nbsvm",
+    "emo_sgd": "pred_emo_sgd",
+    "emo_ensemble": "emotion_ml_label",
 }
 
 _DETAILED_CORE_COLUMNS: tuple[str, ...] = (
     "stt",
+    "comment_type",
     "comment_id",
     "reply_id",
+    "parent_comment_id",
     "username",
     "nickname",
     "likes",
+    "reply_count",
     "language",
-    "original_text",
+    "created_at",
+    "comment",
     "cleaned_text",
     "segmented_text",
     "is_duplicate",
     "has_sarcasm_signal",
-    "needs_audit",
+    "needs_review",
     "is_on_topic",
     "context_relevance",
     "matched_video_terms",
     "context_alignment",
-    "polarity_label",
+    "polarity",
+    "polarity_vi",
     "polarity_score",
-    "score_POS",
-    "score_NEG",
-    "score_NEU",
-    "emotion_label",
+    "polarity_confidence_pct",
+    "score_pos",
+    "score_neg",
+    "score_neu",
+    "emotion",
+    "emotion_vi",
+    "emotion_confidence_pct",
     "pred_nb",
     "pred_cnb",
     "pred_lr",
@@ -154,71 +188,21 @@ _DETAILED_CORE_COLUMNS: tuple[str, ...] = (
     "pred_emo_sgd",
 )
 
-_DETAILED_GEMMA_COLUMNS: tuple[str, ...] = (
-    "gemma_audited",
-    "gemma_polarity",
-    "gemma_emotion",
-    "gemma_agrees_polarity",
-    "gemma_agrees_emotion",
+_DETAILED_AI_COLUMNS: tuple[str, ...] = (
+    "ai_audited",
+    "ai_polarity",
+    "ai_polarity_vi",
+    "ai_emotion",
+    "ai_emotion_vi",
+    "ai_is_sarcasm",
+    "ai_agrees_polarity",
+    "ai_agrees_emotion",
+    "ai_reason",
 )
-
-DETAILED_COLUMN_HEADERS: dict[str, str] = {
-    "stt": "stt\n(số thứ tự)",
-    "comment_id": "comment_id\n(mã bình luận)",
-    "reply_id": "reply_id\n(mã trả lời)",
-    "username": "username\n(tài khoản)",
-    "nickname": "nickname\n(tên hiển thị)",
-    "likes": "likes\n(lượt thích)",
-    "language": "language\n(ngôn ngữ)",
-    "original_text": "original_text\n(nội dung gốc)",
-    "cleaned_text": "cleaned_text\n(nội dung đã làm sạch)",
-    "segmented_text": "segmented_text\n(văn bản đã tách từ)",
-    "is_duplicate": "is_duplicate\n(bình luận trùng lặp)",
-    "has_sarcasm_signal": "has_sarcasm_signal\n(dấu hiệu mỉa mai)",
-    "needs_audit": "needs_audit\n(cần thẩm định kỹ)",
-    "is_on_topic": "is_on_topic\n(bám sát chủ đề video)",
-    "context_relevance": "context_relevance\n(độ liên quan video 0-1)",
-    "matched_video_terms": "matched_video_terms\n(từ khóa video khớp)",
-    "context_alignment": "context_alignment\n(liên hệ với nội dung video)",
-    "polarity_label": "polarity_label\n(nhãn sắc thái chuẩn)",
-    "polarity_score": "polarity_score\n(điểm cực tính -1 đến +1)",
-    "score_POS": "score_POS\n(xác suất tích cực)",
-    "score_NEG": "score_NEG\n(xác suất tiêu cực)",
-    "score_NEU": "score_NEU\n(xác suất trung tính)",
-    "emotion_label": "emotion_label\n(nhãn cảm xúc chuẩn)",
-    "pred_nb": "pred_nb\n(dự đoán multinomial nb)",
-    "pred_cnb": "pred_cnb\n(dự đoán complement nb)",
-    "pred_lr": "pred_lr\n(dự đoán logistic regression)",
-    "pred_ridge": "pred_ridge\n(dự đoán ridge classifier)",
-    "pred_sgd": "pred_sgd\n(dự đoán sgd classifier)",
-    "pred_svm": "pred_svm\n(dự đoán linear svm)",
-    "pred_nbsvm": "pred_nbsvm\n(dự đoán nbsvm)",
-    "pred_rbf_svm": "pred_rbf_svm\n(dự đoán rbf kernel svm)",
-    "pred_rf": "pred_rf\n(dự đoán random forest)",
-    "pred_tree": "pred_tree\n(dự đoán histgradientboosting)",
-    "pred_ml_ensemble": "pred_ml_ensemble\n(dự đoán ml ensemble)",
-    "pred_lexicon": "pred_lexicon\n(dự đoán từ điển luật)",
-    "dl_primary_model": "dl_primary_model\n(mô hình học sâu sử dụng)",
-    "pred_phobert": "pred_phobert\n(dự đoán phobert - vi)",
-    "pred_visobert": "pred_visobert\n(dự đoán visobert - vi)",
-    "pred_roberta": "pred_roberta\n(dự đoán twitter-roberta - en)",
-    "emotion_ml_label": "emotion_ml_label\n(cảm xúc ml ensemble)",
-    "pred_emo_cnb": "pred_emo_cnb\n(cảm xúc complement nb)",
-    "pred_emo_lr": "pred_emo_lr\n(cảm xúc logistic regression)",
-    "pred_emo_ridge": "pred_emo_ridge\n(cảm xúc ridge classifier)",
-    "pred_emo_svm": "pred_emo_svm\n(cảm xúc linear svm)",
-    "pred_emo_nbsvm": "pred_emo_nbsvm\n(cảm xúc nbsvm)",
-    "pred_emo_sgd": "pred_emo_sgd\n(cảm xúc sgd classifier)",
-    "gemma_audited": "gemma_audited\n(đã thẩm định gemma)",
-    "gemma_polarity": "gemma_polarity\n(nhãn sắc thái gemma)",
-    "gemma_emotion": "gemma_emotion\n(nhãn cảm xúc gemma)",
-    "gemma_agrees_polarity": "gemma_agrees_polarity\n(khớp sắc thái với gemma)",
-    "gemma_agrees_emotion": "gemma_agrees_emotion\n(khớp cảm xúc với gemma)",
-}
 
 _NOISE_COLUMNS: tuple[str, ...] = (
     "stt",
-    "original_text",
+    "comment",
     "filter_reason_vi",
     "filter_reason",
     "language",
@@ -228,38 +212,9 @@ _NOISE_COLUMNS: tuple[str, ...] = (
     "comment_id",
 )
 
-NOISE_COLUMN_HEADERS: dict[str, str] = {
-    "stt": "stt\n(số thứ tự)",
-    "original_text": "original_text\n(nội dung gốc)",
-    "filter_reason_vi": "filter_reason_vi\n(lý do lọc)",
-    "filter_reason": "filter_reason\n(mã lý do lọc)",
-    "language": "language\n(ngôn ngữ)",
-    "likes": "likes\n(lượt thích)",
-    "username": "username\n(tài khoản)",
-    "nickname": "nickname\n(tên hiển thị)",
-    "comment_id": "comment_id\n(mã bình luận)",
-}
-
-COMPARISON_COLUMN_HEADERS: dict[str, str] = {
-    "task": "task\n(nhiệm vụ)",
-    "model": "model\n(mô hình)",
-    "family": "family\n(nhóm phương pháp)",
-    "total_comments": "total_comments\n(số bình luận)",
-    "pos_count": "pos_count\n(tích cực SL)",
-    "neu_count": "neu_count\n(trung tính SL)",
-    "neg_count": "neg_count\n(tiêu cực SL)",
-    "pos_pct": "pos_pct\n(tích cực %)",
-    "neu_pct": "neu_pct\n(trung tính %)",
-    "neg_pct": "neg_pct\n(tiêu cực %)",
-    "agreement_vs_gemma_pct": "agreement_vs_gemma_pct\n(khớp gemma %)",
-    "macro_f1_vs_gemma": "macro_f1_vs_gemma\n(macro-f1 so với gemma)",
-    "cohen_kappa_vs_gemma": "cohen_kappa_vs_gemma\n(cohen kappa so với gemma)",
-    "inference_time_sec": "inference_time_sec\n(thời gian chạy giây)",
-}
-
 
 def _strip_row_keys(row: dict[str, Any]) -> dict[str, Any]:
-    """Chuẩn hóa key về tên cột gốc và dọn giá trị NaN."""
+    """Chuẩn hóa key về tên cột gốc 1 dòng và dọn giá trị NaN."""
     cleaned: dict[str, Any] = {}
     for k, v in row.items():
         base_k = str(k).split("\n", 1)[0].strip()
@@ -270,8 +225,11 @@ def _strip_row_keys(row: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _has_gemma_audit_rows(norm_rows: Sequence[dict[str, Any]]) -> bool:
-    return any(str(r.get("gemma_audited", "")).strip().lower() == "true" for r in norm_rows)
+def _has_ai_audit_rows(norm_rows: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        _parse_bool_flag(r.get("ai_audited", r.get("gemma_audited", False)))
+        for r in norm_rows
+    )
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -283,13 +241,23 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
-def _format_pct_str(val: Any) -> str:
+def _safe_float(val: Any, digits: int = 4) -> float | None:
     try:
         if val == "" or val is None or pd.isna(val):
-            return ""
-        return f"{float(val) * 100.0:.1f}%"
+            return None
+        return round(float(val), digits)
     except (TypeError, ValueError):
-        return ""
+        return None
+
+
+def _to_pct_num(row: dict[str, Any], pct_key: str, prob_key: str) -> float | None:
+    pct_val = _safe_float(row.get(pct_key), digits=2)
+    if pct_val is not None:
+        return pct_val
+    prob_val = _safe_float(row.get(prob_key), digits=6)
+    if prob_val is None:
+        return None
+    return round(prob_val * 100.0, 2)
 
 
 def _parse_bool_flag(val: Any) -> bool:
@@ -332,52 +300,86 @@ def _sort_rows_by_likes_desc(norm_rows: Sequence[dict[str, Any]]) -> list[dict[s
 
 
 def format_final_results_df(clean_rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
-    """Tạo DataFrame `final_results.csv` (tiêu đề song ngữ 2 dòng Anh–Việt, 12 cột lõi hoặc 16 cột khi bật AI Audit; sắp xếp bình luận chính theo lượt thích giảm dần và nhóm trả lời ngay bên dưới bình luận cha)."""
+    """Tạo DataFrame `final_results.csv` chuẩn 1 dòng snake_case, giá trị số thuần túy."""
     norm_rows = _sort_rows_by_likes_desc([_strip_row_keys(r) for r in clean_rows])
-    has_gemma = _has_gemma_audit_rows(norm_rows)
+    has_ai = _has_ai_audit_rows(norm_rows)
 
-    cols = list(_FINAL_CORE_COLUMNS[:6])
-    if has_gemma:
-        cols.extend(_FINAL_GEMMA_COLUMNS)
-    cols.extend(_FINAL_CORE_COLUMNS[6:])
+    cols = list(_FINAL_CORE_COLUMNS)
+    if has_ai:
+        cols.extend(_FINAL_AI_COLUMNS)
 
     out_rows: list[dict[str, Any]] = []
     for stt, r in enumerate(norm_rows, start=1):
-        g_pol = str(r.get("gemma_polarity", "")).strip()
-        g_audited = _parse_bool_flag(r.get("gemma_audited", False))
-        lang_code = str(r.get("language", "")).strip().lower()
+        parent_id = str(r.get("parent_comment_id") or "").strip()
+        is_reply = _parse_bool_flag(r.get("is_reply", False)) or bool(parent_id)
+        raw_cid = str(r.get("comment_id") or "").strip()
+        raw_rid = str(r.get("reply_id") or "").strip()
+        comment_id = "" if is_reply else raw_cid
+        reply_id = (raw_rid or raw_cid) if is_reply else ""
+
+        pol_code = str(r.get("polarity", r.get("polarity_label", "")) or "").strip()
+        emo_code = str(r.get("emotion", r.get("emotion_label", "")) or "").strip()
+        lang_code = str(r.get("language", "") or "").strip().lower()
+
+        ai_audited = _parse_bool_flag(r.get("ai_audited", r.get("gemma_audited", False)))
+        ai_pol = str(r.get("ai_polarity", r.get("gemma_polarity", "")) or "").strip()
+        ai_pol_vi = str(r.get("ai_polarity_vi", "") or "").strip() or (
+            LABEL_VI_MAP.get(ai_pol, ai_pol) if ai_audited else ""
+        )
+        ai_emo = str(r.get("ai_emotion", r.get("gemma_emotion", "")) or "").strip()
+        ai_emo_vi = str(r.get("ai_emotion_vi", r.get("gemma_emotion_vi", "")) or "").strip()
+        raw_sarcasm = r.get("ai_is_sarcasm", r.get("gemma_is_sarcasm", ""))
+        raw_agree_pol = r.get("ai_agrees_polarity", r.get("gemma_agrees_polarity", ""))
+        raw_agree_emo = r.get("ai_agrees_emotion", r.get("gemma_agrees_emotion", ""))
+        ai_reason = str(r.get("ai_reason", r.get("gemma_reason", "")) or "").strip()
+
         row_out: dict[str, Any] = {
             "stt": stt,
-            "original_text": r.get("original_text", ""),
-            "polarity_vi": r.get("polarity_vi", ""),
-            "polarity_confidence": _format_pct_str(r.get("polarity_confidence", "")),
-            "emotion_vi": r.get("emotion_vi", ""),
-            "emotion_confidence": _format_pct_str(r.get("emotion_confidence", "")),
-            "gemma_polarity_vi": LABEL_VI_MAP.get(g_pol, g_pol) if g_audited else "",
-            "gemma_emotion_vi": r.get("gemma_emotion_vi", "") if g_audited else "",
-            "gemma_is_sarcasm": (
-                ("Có" if _parse_bool_flag(r.get("gemma_is_sarcasm", False)) else "Không")
-                if g_audited
-                else ""
-            ),
-            "gemma_reason": r.get("gemma_reason", "") if g_audited else "",
-            "likes": _safe_int(r.get("likes"), 0),
-            "comment_type": "Trả lời" if _parse_bool_flag(r.get("is_reply", False)) else "Bình luận chính",
+            "comment_type": "Trả lời" if is_reply else "Bình luận chính",
+            "comment_id": comment_id,
+            "reply_id": reply_id,
+            "parent_comment_id": parent_id if is_reply else "",
             "username": r.get("username", ""),
-            "language": _LANG_VI_MAP.get(lang_code, lang_code),
-            "created_at": r.get("created_at", ""),
+            "likes": _safe_int(r.get("likes"), 0),
             "reply_count": _safe_int(r.get("reply_count"), 0),
+            "language": lang_code,
+            "created_at": r.get("created_at", ""),
+            "comment": r.get("comment", r.get("original_text", "")),
+            "polarity": pol_code,
+            "polarity_vi": r.get("polarity_vi", LABEL_VI_MAP.get(pol_code, pol_code)),
+            "polarity_score": _safe_float(r.get("polarity_score"), digits=4),
+            "polarity_confidence_pct": _to_pct_num(r, "polarity_confidence_pct", "polarity_confidence"),
+            "emotion": emo_code,
+            "emotion_vi": r.get("emotion_vi", ""),
+            "emotion_confidence_pct": _to_pct_num(r, "emotion_confidence_pct", "emotion_confidence"),
+            "is_on_topic": _parse_bool_flag(r.get("is_on_topic", False)),
+            "context_relevance": _safe_float(r.get("context_relevance"), digits=4),
+            "needs_review": _parse_bool_flag(r.get("needs_review", r.get("needs_audit", False))),
+            "ai_polarity": ai_pol if ai_audited else "",
+            "ai_polarity_vi": ai_pol_vi if ai_audited else "",
+            "ai_emotion": ai_emo if ai_audited else "",
+            "ai_emotion_vi": ai_emo_vi if ai_audited else "",
+            "ai_is_sarcasm": _parse_bool_flag(raw_sarcasm) if ai_audited else "",
+            "ai_agrees_polarity": (
+                _parse_bool_flag(raw_agree_pol) if (ai_audited and raw_agree_pol != "") else ""
+            ),
+            "ai_agrees_emotion": (
+                _parse_bool_flag(raw_agree_emo) if (ai_audited and raw_agree_emo != "") else ""
+            ),
+            "ai_reason": ai_reason if ai_audited else "",
         }
         out_rows.append({c: row_out[c] for c in cols})
 
-    df = pd.DataFrame(out_rows, columns=cols) if out_rows else pd.DataFrame(columns=cols)
-    return df.rename(columns=FINAL_COLUMN_HEADERS)
+    return pd.DataFrame(out_rows, columns=cols) if out_rows else pd.DataFrame(columns=cols)
 
 
-def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.DataFrame:
-    """Tạo bảng `detailed_model_outputs.csv` (tiêu đề song ngữ 2 dòng Anh–Việt; đồng bộ STT, sắp xếp bình luận chính theo likes giảm dần và nhóm trả lời ngay bên dưới bình luận cha giống final_results.csv)."""
+def build_detailed_model_outputs_df(
+    clean_rows: Sequence[dict[str, Any]],
+    full_models: bool = False,
+) -> pd.DataFrame:
+    """Tạo bảng `detailed_model_outputs.csv` chuẩn 1 dòng snake_case, chỉ giữ các mô hình thực sự chạy."""
     norm_rows = _sort_rows_by_likes_desc([_strip_row_keys(r) for r in clean_rows])
-    has_gemma = _has_gemma_audit_rows(norm_rows)
+    has_ai = _has_ai_audit_rows(norm_rows)
 
     def _is_vi(r: dict[str, Any]) -> bool:
         return str(r.get("language", "")).strip().lower() in {"vi", "tiếng việt"}
@@ -403,8 +405,23 @@ def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.
         for r in norm_rows
     )
 
+    allowed_pol_cols = (
+        set(_POLARITY_KEY_TO_COL.values())
+        if full_models
+        else {_POLARITY_KEY_TO_COL[k] for k in CORE_POLARITY_MODEL_KEYS if k in _POLARITY_KEY_TO_COL}
+    )
+    disallowed_pol_cols = set(_POLARITY_KEY_TO_COL.values()) - allowed_pol_cols
+    allowed_emo_cols = (
+        set(_EMOTION_KEY_TO_COL.values())
+        if full_models
+        else {_EMOTION_KEY_TO_COL[k] for k in CORE_EMOTION_MODEL_KEYS if k in _EMOTION_KEY_TO_COL}
+    )
+    disallowed_emo_cols = set(_EMOTION_KEY_TO_COL.values()) - allowed_emo_cols
+
     cols: list[str] = []
     for col in _DETAILED_CORE_COLUMNS:
+        if col in disallowed_pol_cols or col in disallowed_emo_cols:
+            continue
         if col == "dl_primary_model":
             if has_dl:
                 cols.append(col)
@@ -417,65 +434,108 @@ def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.
         else:
             cols.append(col)
 
-    if has_gemma:
-        cols.extend(_DETAILED_GEMMA_COLUMNS)
+    if has_ai:
+        cols.extend(_DETAILED_AI_COLUMNS)
 
     out_rows: list[dict[str, Any]] = []
     for stt, r in enumerate(norm_rows, start=1):
         row_copy = dict(r)
+        parent_id = str(row_copy.get("parent_comment_id") or "").strip()
+        is_reply = _parse_bool_flag(row_copy.get("is_reply", False)) or bool(parent_id)
+        raw_cid = str(row_copy.get("comment_id") or "").strip()
+        raw_rid = str(row_copy.get("reply_id") or "").strip()
+
         row_copy["stt"] = stt
-        is_reply = _parse_bool_flag(row_copy.get("is_reply", False)) or bool(
-            str(row_copy.get("parent_comment_id") or "").strip()
-        )
-        row_copy["reply_id"] = row_copy.get("comment_id", "") if is_reply else ""
-        if is_reply:
-            row_copy["comment_id"] = ""
+        row_copy["comment_type"] = "Trả lời" if is_reply else "Bình luận chính"
+        row_copy["comment_id"] = "" if is_reply else raw_cid
+        row_copy["reply_id"] = (raw_rid or raw_cid) if is_reply else ""
+        row_copy["parent_comment_id"] = parent_id if is_reply else ""
         row_copy["likes"] = _safe_int(row_copy.get("likes"), 0)
+        row_copy["reply_count"] = _safe_int(row_copy.get("reply_count"), 0)
 
         lang_raw = str(row_copy.get("language", "")).strip().lower()
         is_vi_row = lang_raw in {"vi", "tiếng việt"}
         is_en_row = lang_raw in {"en", "tiếng anh"}
-        row_copy["language"] = _LANG_VI_MAP.get(lang_raw, row_copy.get("language", ""))
+        row_copy["language"] = "vi" if is_vi_row else ("en" if is_en_row else lang_raw)
+        row_copy["comment"] = row_copy.get("comment", row_copy.get("original_text", ""))
+        row_copy["needs_review"] = _parse_bool_flag(
+            row_copy.get("needs_review", row_copy.get("needs_audit", False))
+        )
+        row_copy["is_on_topic"] = _parse_bool_flag(row_copy.get("is_on_topic", False))
+        row_copy["is_duplicate"] = _parse_bool_flag(row_copy.get("is_duplicate", False))
+        row_copy["has_sarcasm_signal"] = _parse_bool_flag(row_copy.get("has_sarcasm_signal", False))
+        row_copy["context_relevance"] = _safe_float(row_copy.get("context_relevance"), digits=4)
+
+        pol_code = str(row_copy.get("polarity", row_copy.get("polarity_label", "")) or "").strip()
+        emo_code = str(row_copy.get("emotion", row_copy.get("emotion_label", "")) or "").strip()
+        row_copy["polarity"] = pol_code
+        row_copy["polarity_vi"] = row_copy.get("polarity_vi", LABEL_VI_MAP.get(pol_code, pol_code))
+        row_copy["polarity_score"] = _safe_float(row_copy.get("polarity_score"), digits=4)
+        row_copy["polarity_confidence_pct"] = _to_pct_num(
+            row_copy, "polarity_confidence_pct", "polarity_confidence"
+        )
+        row_copy["score_pos"] = _safe_float(row_copy.get("score_pos", row_copy.get("score_POS")), digits=4)
+        row_copy["score_neg"] = _safe_float(row_copy.get("score_neg", row_copy.get("score_NEG")), digits=4)
+        row_copy["score_neu"] = _safe_float(row_copy.get("score_neu", row_copy.get("score_NEU")), digits=4)
+        row_copy["emotion"] = emo_code
+        row_copy["emotion_confidence_pct"] = _to_pct_num(
+            row_copy, "emotion_confidence_pct", "emotion_confidence"
+        )
 
         dl_primary_fallback = str(row_copy.get("pred_dl_primary", "")).strip()
         if not str(row_copy.get("dl_primary_model", "")).strip():
-            row_copy["dl_primary_model"] = "PhoBERT" if is_vi_row else ("Twitter-RoBERTa" if is_en_row else "")
+            row_copy["dl_primary_model"] = (
+                "PhoBERT" if (has_dl and is_vi_row) else ("Twitter-RoBERTa" if (has_dl and is_en_row) else "")
+            )
 
         if is_vi_row:
-            row_copy["pred_phobert"] = str(row_copy.get("pred_phobert", "")).strip() or dl_primary_fallback or "—"
-            row_copy["pred_visobert"] = str(row_copy.get("pred_visobert", "")).strip() or "—"
-            row_copy["pred_roberta"] = "—"
+            row_copy["pred_phobert"] = str(row_copy.get("pred_phobert", "")).strip() or dl_primary_fallback
+            row_copy["pred_visobert"] = str(row_copy.get("pred_visobert", "")).strip()
+            row_copy["pred_roberta"] = ""
         elif is_en_row:
-            row_copy["pred_phobert"] = "—"
-            row_copy["pred_visobert"] = "—"
-            row_copy["pred_roberta"] = str(row_copy.get("pred_roberta", "")).strip() or dl_primary_fallback or "—"
+            row_copy["pred_phobert"] = ""
+            row_copy["pred_visobert"] = ""
+            row_copy["pred_roberta"] = str(row_copy.get("pred_roberta", "")).strip() or dl_primary_fallback
         else:
             for k in ("pred_phobert", "pred_visobert", "pred_roberta"):
-                row_copy[k] = str(row_copy.get(k, "")).strip() or "—"
+                row_copy[k] = str(row_copy.get(k, "")).strip()
+
+        ai_audited = _parse_bool_flag(row_copy.get("ai_audited", row_copy.get("gemma_audited", False)))
+        ai_pol = str(row_copy.get("ai_polarity", row_copy.get("gemma_polarity", "")) or "").strip()
+        ai_emo = str(row_copy.get("ai_emotion", row_copy.get("gemma_emotion", "")) or "").strip()
+        ai_emo_vi = str(row_copy.get("ai_emotion_vi", row_copy.get("gemma_emotion_vi", "")) or "").strip()
+        raw_sarcasm = row_copy.get("ai_is_sarcasm", row_copy.get("gemma_is_sarcasm", ""))
+        raw_agree_pol = row_copy.get("ai_agrees_polarity", row_copy.get("gemma_agrees_polarity", ""))
+        raw_agree_emo = row_copy.get("ai_agrees_emotion", row_copy.get("gemma_agrees_emotion", ""))
+        row_copy["ai_audited"] = ai_audited
+        row_copy["ai_polarity"] = ai_pol if ai_audited else ""
+        row_copy["ai_polarity_vi"] = (
+            str(row_copy.get("ai_polarity_vi", "") or "").strip() or LABEL_VI_MAP.get(ai_pol, ai_pol)
+            if ai_audited
+            else ""
+        )
+        row_copy["ai_emotion"] = ai_emo if ai_audited else ""
+        row_copy["ai_emotion_vi"] = ai_emo_vi if ai_audited else ""
+        row_copy["ai_is_sarcasm"] = _parse_bool_flag(raw_sarcasm) if ai_audited else ""
+        row_copy["ai_agrees_polarity"] = (
+            _parse_bool_flag(raw_agree_pol) if (ai_audited and raw_agree_pol != "") else ""
+        )
+        row_copy["ai_agrees_emotion"] = (
+            _parse_bool_flag(raw_agree_emo) if (ai_audited and raw_agree_emo != "") else ""
+        )
+        row_copy["ai_reason"] = (
+            str(row_copy.get("ai_reason", row_copy.get("gemma_reason", "")) or "").strip()
+            if ai_audited
+            else ""
+        )
 
         out_rows.append({c: row_copy.get(c, "") for c in cols})
 
-    optional_pred_cols = {
-        "pred_nb",
-        "pred_cnb",
-        "pred_lr",
-        "pred_ridge",
-        "pred_sgd",
-        "pred_svm",
-        "pred_nbsvm",
-        "pred_rbf_svm",
-        "pred_rf",
-        "pred_tree",
-        "pred_ml_ensemble",
-        "pred_lexicon",
-        "emotion_ml_label",
-        "pred_emo_cnb",
-        "pred_emo_lr",
-        "pred_emo_ridge",
-        "pred_emo_svm",
-        "pred_emo_nbsvm",
-        "pred_emo_sgd",
-    }
+    optional_pred_cols = (
+        set(_POLARITY_KEY_TO_COL.values())
+        | set(_EMOTION_KEY_TO_COL.values())
+        | {"pred_lexicon", "pred_phobert", "pred_visobert", "pred_roberta"}
+    )
     if out_rows:
         cols = [
             c
@@ -484,8 +544,7 @@ def build_detailed_model_outputs_df(clean_rows: Sequence[dict[str, Any]]) -> pd.
             or any(str(row.get(c, "") or "").strip() not in {"", "—"} for row in out_rows)
         ]
 
-    df = pd.DataFrame(out_rows, columns=cols) if out_rows else pd.DataFrame(columns=cols)
-    return df.rename(columns=DETAILED_COLUMN_HEADERS)
+    return pd.DataFrame(out_rows, columns=cols) if out_rows else pd.DataFrame(columns=cols)
 
 
 def resolve_local_input_dir(input_dir: str | Path) -> dict[str, Any]:
@@ -622,7 +681,7 @@ def _select_smart_audit_indices(
 
 
 class SentimentPipeline:
-    """Pipeline 4 giai đoạn: data/<post_id>/ (thu thập) -> outputs/<post_id>/ (kết quả sau xử lý)."""
+    """Pipeline phân tích cảm xúc TikTok song ngữ: Chuẩn bị -> Ngữ cảnh -> Tiền xử lý -> Cảm xúc 3 tầng -> AI Đối chiếu -> Xuất kết quả."""
 
     def __init__(
         self,
@@ -635,22 +694,69 @@ class SentimentPipeline:
         gemini_model: str | None = None,
         gemini_api_key: str | None = None,
         env_path: str | Path | None = None,
+        runtime_profile: RuntimeProfile | None = None,
+        device: str = "auto",
+        cpu_quantize: bool = False,
+        min_dl_lang_count: int = 5,
+        llm_client: LLMClient | None = None,
     ) -> None:
+        resolved_profile = (
+            runtime_profile
+            if runtime_profile is not None
+            else (
+                getattr(comment_analyzer, "runtime_profile", None)
+                if comment_analyzer is not None
+                else None
+            )
+        )
+        if resolved_profile is None:
+            resolved_profile = detect_runtime_profile(
+                requested_device=device,
+                cpu_quantize=cpu_quantize,
+            )
+        self.runtime_profile = resolved_profile
+        apply_cpu_thread_settings(self.runtime_profile)
+
+        shared_llm_client = llm_client
+        if shared_llm_client is None and media_analyzer is not None:
+            shared_llm_client = getattr(media_analyzer, "llm_client", None)
+        if shared_llm_client is None and ai_auditor is not None:
+            shared_llm_client = getattr(ai_auditor, "llm_client", None)
+        if shared_llm_client is None:
+            shared_llm_client = LLMClient(
+                ollama_url=ollama_url,
+                model_name=ollama_model,
+                gemini_model=gemini_model,
+                gemini_api_key=gemini_api_key,
+                env_path=env_path,
+            )
+        self.llm_client = shared_llm_client
+
         self.media_analyzer = media_analyzer or MediaAnalyzer(
             ollama_url=ollama_url,
             model_name=ollama_model,
+            whisper_device=self.runtime_profile.whisper_device,
+            whisper_compute_type=self.runtime_profile.whisper_compute_type,
+            whisper_beam_size=self.runtime_profile.whisper_beam_size,
             gemini_model=gemini_model,
             gemini_api_key=gemini_api_key,
             env_path=env_path,
+            llm_client=shared_llm_client,
         )
         self.text_preprocessor = text_preprocessor or TextPreprocessor()
-        self.comment_analyzer = comment_analyzer or CommentAnalyzer()
+        self.comment_analyzer = comment_analyzer or CommentAnalyzer(
+            device=device,
+            cpu_quantize=cpu_quantize,
+            min_dl_lang_count=min_dl_lang_count,
+            runtime_profile=self.runtime_profile,
+        )
         self.ai_auditor = ai_auditor or GemmaAuditor(
             ollama_url=ollama_url,
             model_name=ollama_model,
             gemini_model=gemini_model,
             gemini_api_key=gemini_api_key,
             env_path=env_path,
+            llm_client=shared_llm_client,
         )
 
     @staticmethod
@@ -676,21 +782,19 @@ class SentimentPipeline:
         metadata_rows: Sequence[dict[str, Any]],
         analyzed: Sequence[AnalyzedComment],
         audits: Sequence[GemmaAuditItem],
+        full_models: bool = False,
+        write_report_json: bool = False,
     ) -> dict[str, str]:
         out_path.mkdir(parents=True, exist_ok=True)
         exported: dict[str, str] = {}
-
-        # 1. report.json
-        report_file = out_path / "report.json"
-        with report_file.open("w", encoding="utf-8") as f:
-            json.dump(report, f, ensure_ascii=False, indent=2)
-        exported["report_json"] = str(report_file)
 
         # Chuẩn bị toàn bộ thuộc tính của từng comment sạch (giữ nguyên 100% kết quả thực tế từ Giai đoạn 3)
         audit_map = {g.comment_index: g for g in audits}
         clean_rows: list[dict[str, Any]] = []
         for idx, item in enumerate(analyzed):
             g = audit_map.get(idx)
+            g_audited = bool(g and g.gemma_audited)
+            ai_pol = g.gemma_polarity if g else ""
             clean_rows.append(
                 {
                     "comment_id": item.comment_id,
@@ -702,26 +806,32 @@ class SentimentPipeline:
                     "reply_count": item.reply_count,
                     "created_at": item.created_at,
                     "language": item.language,
+                    "comment": item.original_text,
                     "original_text": item.original_text,
                     "cleaned_text": item.cleaned_text,
                     "segmented_text": item.segmented_text,
                     "is_duplicate": item.is_duplicate,
                     "has_sarcasm_signal": item.has_sarcasm_signal,
+                    "needs_review": item.needs_audit,
                     "needs_audit": item.needs_audit,
                     "is_on_topic": item.is_on_topic,
                     "context_relevance": item.context_relevance,
                     "matched_video_terms": ", ".join(item.matched_video_terms),
                     "context_alignment": item.context_alignment,
+                    "polarity": item.polarity_label,
                     "polarity_label": item.polarity_label,
                     "polarity_vi": item.polarity_vi,
                     "polarity_confidence": item.polarity_confidence,
+                    "polarity_confidence_pct": round(float(item.polarity_confidence) * 100.0, 2),
                     "polarity_score": item.polarity_score,
-                    "score_POS": item.polarity_probs.get("POS", 0.0),
-                    "score_NEG": item.polarity_probs.get("NEG", 0.0),
-                    "score_NEU": item.polarity_probs.get("NEU", 0.0),
+                    "score_pos": item.polarity_probs.get("POS", 0.0),
+                    "score_neg": item.polarity_probs.get("NEG", 0.0),
+                    "score_neu": item.polarity_probs.get("NEU", 0.0),
+                    "emotion": item.emotion_label,
                     "emotion_label": item.emotion_label,
                     "emotion_vi": item.emotion_vi,
                     "emotion_confidence": item.emotion_confidence,
+                    "emotion_confidence_pct": round(float(item.emotion_confidence) * 100.0, 2),
                     "pred_nb": item.pred_nb,
                     "pred_cnb": item.pred_cnb,
                     "pred_lr": item.pred_lr,
@@ -746,29 +856,26 @@ class SentimentPipeline:
                     "pred_emo_svm": item.pred_emo_svm,
                     "pred_emo_nbsvm": item.pred_emo_nbsvm,
                     "pred_emo_sgd": item.pred_emo_sgd,
-                    "gemma_audited": g.gemma_audited if g else False,
-                    "gemma_polarity": g.gemma_polarity if g else "",
-                    "gemma_emotion": g.gemma_emotion if g else "",
-                    "gemma_emotion_vi": g.gemma_emotion_vi if g else "",
-                    "gemma_is_sarcasm": g.gemma_is_sarcasm if (g and g.gemma_audited) else "",
-                    "gemma_agrees_polarity": (
-                        g.gemma_agrees_polarity if (g and g.gemma_audited) else ""
-                    ),
-                    "gemma_agrees_emotion": (
-                        g.gemma_agrees_emotion if (g and g.gemma_audited) else ""
-                    ),
-                    "gemma_reason": g.gemma_reason if g else "",
+                    "ai_audited": g_audited,
+                    "ai_polarity": ai_pol if g_audited else "",
+                    "ai_polarity_vi": LABEL_VI_MAP.get(ai_pol, ai_pol) if g_audited else "",
+                    "ai_emotion": g.gemma_emotion if g_audited and g else "",
+                    "ai_emotion_vi": g.gemma_emotion_vi if g_audited and g else "",
+                    "ai_is_sarcasm": g.gemma_is_sarcasm if (g and g_audited) else "",
+                    "ai_agrees_polarity": g.gemma_agrees_polarity if (g and g_audited) else "",
+                    "ai_agrees_emotion": g.gemma_agrees_emotion if (g and g_audited) else "",
+                    "ai_reason": g.gemma_reason if g_audited and g else "",
                 }
             )
 
-        # 2. final_results.csv
+        # 1. final_results.csv
         final_csv = out_path / "final_results.csv"
         format_final_results_df(clean_rows).to_csv(final_csv, index=False, encoding="utf-8-sig")
         exported["final_results_csv"] = str(final_csv)
 
-        # 2b. detailed_model_outputs.csv
+        # 2. detailed_model_outputs.csv
         detailed_csv = out_path / "detailed_model_outputs.csv"
-        build_detailed_model_outputs_df(clean_rows).to_csv(
+        build_detailed_model_outputs_df(clean_rows, full_models=full_models).to_csv(
             detailed_csv, index=False, encoding="utf-8-sig"
         )
         exported["detailed_model_outputs_csv"] = str(detailed_csv)
@@ -783,10 +890,10 @@ class SentimentPipeline:
             lang_code = str(p.language or "").strip().lower()
             raw_noise_items.append(
                 {
-                    "original_text": p.original_text,
+                    "comment": p.original_text,
                     "filter_reason_vi": FILTER_REASON_VI_MAP.get(p.filter_reason, p.filter_reason),
                     "filter_reason": p.filter_reason,
-                    "language": _LANG_VI_MAP.get(lang_code, lang_code),
+                    "language": lang_code,
                     "likes": _safe_int(meta.get("likes"), 0),
                     "username": str(meta.get("username", "")),
                     "nickname": str(meta.get("nickname", "")),
@@ -797,7 +904,7 @@ class SentimentPipeline:
         noise_rows = [
             {
                 "stt": stt,
-                "original_text": r["original_text"],
+                "comment": r["comment"],
                 "filter_reason_vi": r["filter_reason_vi"],
                 "filter_reason": r["filter_reason"],
                 "language": r["language"],
@@ -814,39 +921,37 @@ class SentimentPipeline:
             if noise_rows
             else pd.DataFrame(columns=noise_cols)
         )
-        df_noise.rename(columns=NOISE_COLUMN_HEADERS).to_csv(
-            noise_csv, index=False, encoding="utf-8-sig"
-        )
+        df_noise.to_csv(noise_csv, index=False, encoding="utf-8-sig")
         exported["filtered_noise_csv"] = str(noise_csv)
 
         # 4. model_comparison.csv
         comp_csv = out_path / "model_comparison.csv"
         comp_data = report.get("model_comparison") or {}
-        has_gemma = _has_gemma_audit_rows(clean_rows)
+        has_ai = _has_ai_audit_rows(clean_rows) or any(
+            (r.get("agreement_vs_ai_pct") is not None or r.get("agreement_vs_gemma_pct") is not None)
+            for r in (comp_data.get("polarity_models") or [])
+        )
 
-        def _fmt_int_cell(val: Any) -> Any:
+        def _num_int_or_none(val: Any) -> int | None:
             if val is None or val == "" or pd.isna(val):
-                return "—"
+                return None
             return int(round(float(val)))
 
-        def _fmt_pct_cell(val: Any) -> str:
+        def _num_float_or_none(val: Any, digits: int = 4) -> float | None:
             if val is None or val == "" or pd.isna(val):
-                return "—"
-            return f"{float(val):.2f}%"
-
-        def _fmt_float_cell(val: Any, digits: int = 4) -> Any:
-            if val is None or val == "" or pd.isna(val):
-                return "—"
+                return None
             return round(float(val), digits)
 
         comp_raw_items: list[tuple[str, dict[str, Any]]] = []
         for row in comp_data.get("polarity_models") or []:
-            comp_raw_items.append(("Polarity (3 lớp)", row))
+            comp_raw_items.append(("polarity", row))
         for row in comp_data.get("emotion_models") or []:
-            comp_raw_items.append(("Emotion (7 cung bậc)", row))
+            comp_raw_items.append(("emotion", row))
 
         comp_cols = [
             "task",
+            "model_key",
+            "tier",
             "model",
             "family",
             "total_comments",
@@ -857,27 +962,39 @@ class SentimentPipeline:
             "neu_pct",
             "neg_pct",
         ]
-        if has_gemma:
-            comp_cols.extend(["agreement_vs_gemma_pct", "macro_f1_vs_gemma", "cohen_kappa_vs_gemma"])
+        if has_ai:
+            comp_cols.extend(["agreement_vs_ai_pct", "macro_f1_vs_ai", "cohen_kappa_vs_ai"])
         comp_cols.append("inference_time_sec")
 
         comp_formatted_rows: list[dict[str, Any]] = []
         for task_label, row in comp_raw_items:
+            agree_val = row.get("agreement_vs_ai_pct")
+            if agree_val is None:
+                agree_val = row.get("agreement_vs_gemma_pct")
+            f1_val = row.get("macro_f1_vs_ai")
+            if f1_val is None:
+                f1_val = row.get("macro_f1_vs_gemma")
+            kappa_val = row.get("cohen_kappa_vs_ai")
+            if kappa_val is None:
+                kappa_val = row.get("cohen_kappa_vs_gemma")
+
             item_out: dict[str, Any] = {
                 "task": task_label,
+                "model_key": row.get("model_key", ""),
+                "tier": row.get("tier", ""),
                 "model": row.get("model", ""),
                 "family": row.get("family", ""),
-                "total_comments": _fmt_int_cell(row.get("total_comments")),
-                "pos_count": _fmt_int_cell(row.get("pos_count")),
-                "neu_count": _fmt_int_cell(row.get("neu_count")),
-                "neg_count": _fmt_int_cell(row.get("neg_count")),
-                "pos_pct": _fmt_pct_cell(row.get("pos_pct")),
-                "neu_pct": _fmt_pct_cell(row.get("neu_pct")),
-                "neg_pct": _fmt_pct_cell(row.get("neg_pct")),
-                "agreement_vs_gemma_pct": _fmt_pct_cell(row.get("agreement_vs_gemma_pct")),
-                "macro_f1_vs_gemma": _fmt_float_cell(row.get("macro_f1_vs_gemma"), 4),
-                "cohen_kappa_vs_gemma": _fmt_float_cell(row.get("cohen_kappa_vs_gemma"), 4),
-                "inference_time_sec": _fmt_float_cell(row.get("inference_time_sec"), 3),
+                "total_comments": _num_int_or_none(row.get("total_comments")),
+                "pos_count": _num_int_or_none(row.get("pos_count")),
+                "neu_count": _num_int_or_none(row.get("neu_count")),
+                "neg_count": _num_int_or_none(row.get("neg_count")),
+                "pos_pct": _num_float_or_none(row.get("pos_pct"), 2),
+                "neu_pct": _num_float_or_none(row.get("neu_pct"), 2),
+                "neg_pct": _num_float_or_none(row.get("neg_pct"), 2),
+                "agreement_vs_ai_pct": _num_float_or_none(agree_val, 2),
+                "macro_f1_vs_ai": _num_float_or_none(f1_val, 4),
+                "cohen_kappa_vs_ai": _num_float_or_none(kappa_val, 4),
+                "inference_time_sec": _num_float_or_none(row.get("inference_time_sec"), 3),
             }
             comp_formatted_rows.append({c: item_out[c] for c in comp_cols})
 
@@ -886,10 +1003,18 @@ class SentimentPipeline:
             if comp_formatted_rows
             else pd.DataFrame(columns=comp_cols)
         )
-        df_comp.rename(columns=COMPARISON_COLUMN_HEADERS).to_csv(
-            comp_csv, index=False, encoding="utf-8-sig"
-        )
+        for int_col in ("total_comments", "pos_count", "neu_count", "neg_count"):
+            if int_col in df_comp.columns:
+                df_comp[int_col] = pd.array(df_comp[int_col].tolist(), dtype="Int64")
+        df_comp.to_csv(comp_csv, index=False, encoding="utf-8-sig")
         exported["model_comparison_csv"] = str(comp_csv)
+
+        if write_report_json:
+            report_file = out_path / "report.json"
+            exported["report_json"] = str(report_file)
+            report["exported_files"] = dict(exported)
+            with report_file.open("w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
 
         return exported
 
@@ -905,6 +1030,7 @@ class SentimentPipeline:
         run_ai_audit: bool = False,
         audit_limit: int | None = None,
         audit_scope: str = "uncertain",
+        use_audit_cache: bool = True,
         engine_mode: str | int | None = None,
         full_models: bool | None = None,
         max_comments: int = 500,
@@ -917,14 +1043,21 @@ class SentimentPipeline:
         deduplicate_stats: bool = True,
         data_dir: str | Path = "data",
         output_dir: str | Path | None = "outputs",
+        save_chart: str | Path | None = None,
         show_progress: bool = True,
     ) -> dict[str, Any]:
-        """Chạy pipeline: Chuẩn bị dữ liệu -> GĐ 2 & 3 (kết quả thực tế) -> (Tùy chọn GĐ 4 đối chiếu độc lập)."""
+        """Chạy pipeline: Chuẩn bị -> GĐ 1..3 (3 tầng cảm xúc) -> (GĐ 4 AI đối chiếu) -> GĐ 5 Xuất & Trực quan hóa."""
         if not tiktok_url and input_dir is None:
             raise ValueError(
                 "Cần cung cấp `tiktok_url` hoặc `input_dir` (thư mục data/<post_id>/)."
             )
         t_pipeline_start = time.perf_counter()
+        runtime_profile = (
+            getattr(self.comment_analyzer, "runtime_profile", None) or self.runtime_profile
+        )
+        apply_cpu_thread_settings(runtime_profile)
+        print(runtime_profile.summary_line())
+
         if engine_mode is not None and str(engine_mode).strip() != "":
             self.comment_analyzer.engine_mode = normalize_engine_mode(engine_mode)
         if full_models is not None:
@@ -1163,9 +1296,9 @@ class SentimentPipeline:
             )
 
             mode_label = (
-                "Classical ML v3 thuần túy (0% Deep Learning)"
+                "Classical ML Ensemble + Từ điển & Luật (0% Deep Learning)"
                 if getattr(self.comment_analyzer, "engine_mode", "hybrid") == "classical"
-                else "Hybrid (5 họ Classical ML v3 + Lexicon + Deep Learning VI/EN)"
+                else "Kiến trúc 3 tầng (Deep Learning + Classical ML Ensemble + Từ điển & Luật)"
             )
             print(f"[Giai đoạn 3] Đang chạy {mode_label} & Context Alignment...")
             t_stage3 = time.perf_counter()
@@ -1181,7 +1314,14 @@ class SentimentPipeline:
 
             valid_pre = [p for p in preprocessed if p.is_valid]
             valid_pols = [a.polarity_label for a in analyzed]
-            keywords_tfidf = extract_keywords_tfidf(valid_pre, valid_pols, top_k=10)
+            valid_segmented = [a.segmented_text or a.cleaned_text for a in analyzed]
+            keywords_tfidf = extract_keywords_tfidf(
+                valid_pre,
+                valid_pols,
+                top_k=10,
+                segmented_texts=valid_segmented,
+                preprocessed_comments=valid_pre,
+            )
             stage3_dur = round(time.perf_counter() - t_stage3, 3)
             pol_c = (summary or {}).get("polarity_counts") or {}
             pipeline_stages.append(
@@ -1196,7 +1336,7 @@ class SentimentPipeline:
                     ),
                     "metrics": {
                         "chế độ": getattr(self.comment_analyzer, "engine_mode", "hybrid"),
-                        "mô hình": "Đầy đủ" if effective_full_models else "5 đại diện + Ensemble",
+                        "mô hình": "Đầy đủ" if effective_full_models else "Core Ensemble",
                         "tổng câu": len(analyzed),
                     },
                 }
@@ -1300,12 +1440,20 @@ class SentimentPipeline:
                         f"bình luận (phạm vi: {scope_norm}, chỉ so sánh — giữ nguyên kết quả GĐ 3)..."
                     )
                     t_aud = time.perf_counter()
+                    cache_dir = Path(input_dir) if input_dir else resolved_data_dir
+                    audit_cache_path = (
+                        (cache_dir / "audit_cache.json")
+                        if (use_audit_cache and cache_dir is not None)
+                        else None
+                    )
                     subset_audits = self.ai_auditor.audit_comments(
                         analyzed=target_subset,
                         media_result=media_result,
                         audit_limit=None,
                         audit_scope="all",
                         show_progress=show_progress,
+                        cache_path=audit_cache_path,
+                        use_cache=use_audit_cache,
                     )
                     for local_idx, g_item in enumerate(subset_audits):
                         orig_idx = target_indices[local_idx]
@@ -1391,10 +1539,10 @@ class SentimentPipeline:
             "audit_display_name": audit_ai_label,
         }
 
-        total_duration_sec = round(time.perf_counter() - t_pipeline_start, 3)
         report: dict[str, Any] = {
             "run_name": run_name,
-            "total_duration_sec": total_duration_sec,
+            "total_duration_sec": round(time.perf_counter() - t_pipeline_start, 3),
+            "runtime_profile": runtime_profile.to_dict(),
             "ai_config": ai_config,
             "pipeline_stages": pipeline_stages,
             "tiktok_metadata": tiktok_bundle.to_dict() if tiktok_bundle else None,
@@ -1407,6 +1555,20 @@ class SentimentPipeline:
             "ai_audit_status": ai_audit_status,
         }
 
+        # GIAI ĐOẠN 5 (XUẤT KẾT QUẢ CSV/PNG/HTML & GHI REPORT.JSON SAU CÙNG)
+        t_stage5 = time.perf_counter()
+        exported: dict[str, str] = {}
+        stage5_entry: dict[str, Any] = {
+            "id": "GĐ 5",
+            "title": "Xuất kết quả & Trực quan hóa",
+            "status": "skipped",
+            "duration_sec": 0.0,
+            "summary": "Không có thư mục xuất báo cáo",
+            "metrics": {},
+        }
+        pipeline_stages.append(stage5_entry)
+
+        has_valid_stats = summary is not None and summary.get("total_valid_comments", 0) > 0
         if out_path is not None:
             exported = self._export_outputs(
                 out_path=out_path,
@@ -1415,8 +1577,10 @@ class SentimentPipeline:
                 metadata_rows=metadata_rows,
                 analyzed=analyzed,
                 audits=audits,
+                full_models=effective_full_models,
+                write_report_json=False,
             )
-            if summary is not None and summary.get("total_valid_comments", 0) > 0:
+            if has_valid_stats:
                 ov_path = out_path / "dashboard_overview.png"
                 fig_ov = plot_overview_dashboard(report, save_path=ov_path)
                 plt.close(fig_ov)
@@ -1427,6 +1591,19 @@ class SentimentPipeline:
                 plt.close(fig_mod)
                 exported["dashboard_models_png"] = str(mod_path)
 
+                if save_chart:
+                    chart_path = Path(save_chart)
+                    fig_sent = plot_sentiment_dashboard(report, save_path=chart_path)
+                    plt.close(fig_sent)
+                    exported["sentiment_dashboard_png"] = str(chart_path)
+            elif save_chart:
+                print("[Cảnh báo Giai đoạn 5] Không có bình luận hợp lệ để vẽ --save-chart.")
+
+            stage5_entry["status"] = "completed"
+            stage5_entry["duration_sec"] = round(time.perf_counter() - t_stage5, 3)
+            stage5_entry["summary"] = f"Đã xuất {len(exported) + 2} tệp CSV/PNG/HTML/JSON"
+            report["total_duration_sec"] = round(time.perf_counter() - t_pipeline_start, 3)
+
             html_path = out_path / "report.html"
             generate_html_report(
                 report=report,
@@ -1436,14 +1613,36 @@ class SentimentPipeline:
                 save_path=html_path,
             )
             exported["report_html"] = str(html_path)
+
+            report_file = out_path / "report.json"
+            exported["report_json"] = str(report_file)
+            stage5_entry["duration_sec"] = round(time.perf_counter() - t_stage5, 3)
+            stage5_entry["summary"] = f"Đã xuất {len(exported)} tệp kết quả vào {out_path.name}"
+            stage5_entry["metrics"] = {"số tệp": len(exported)}
+            report["total_duration_sec"] = round(time.perf_counter() - t_pipeline_start, 3)
             report["exported_files"] = exported
+
+            with report_file.open("w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+        elif save_chart:
+            if has_valid_stats:
+                chart_path = Path(save_chart)
+                fig_sent = plot_sentiment_dashboard(report, save_path=chart_path)
+                plt.close(fig_sent)
+                exported["sentiment_dashboard_png"] = str(chart_path)
+                stage5_entry["status"] = "completed"
+                stage5_entry["duration_sec"] = round(time.perf_counter() - t_stage5, 3)
+                stage5_entry["summary"] = f"Đã lưu biểu đồ {chart_path.name}"
+                stage5_entry["metrics"] = {"số tệp": len(exported)}
+                report["exported_files"] = exported
+            report["total_duration_sec"] = round(time.perf_counter() - t_pipeline_start, 3)
 
         return report
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Hệ thống Sentiment Analysis TikTok Song ngữ (VI/EN): Gemma 4 E2B + ML/DL."
+        description="Hệ thống Sentiment Analysis TikTok Song ngữ (VI/EN): Kiến trúc 3 tầng (Deep Learning + Classical ML Ensemble + Từ điển & Luật)."
     )
     parser.add_argument("--url", default=None, help="Link video/bài viết TikTok.")
     parser.add_argument(
@@ -1455,12 +1654,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-media",
         action="store_true",
-        help="Bỏ qua Giai đoạn 1 (không chạy Gemma 4 đọc video/ảnh).",
+        help="Bỏ qua Giai đoạn 1 (không chạy AI đọc video/ảnh).",
     )
     parser.add_argument(
         "--reanalyze-media",
         action="store_true",
-        help="Buộc chạy lại Gemma 4 + Whisper ngay cả khi đã có sẵn data/<post_id>/media_context.json.",
+        help="Buộc chạy lại AI Media + Whisper ngay cả khi đã có sẵn data/<post_id>/media_context.json.",
     )
     parser.add_argument(
         "--prepare-only",
@@ -1472,14 +1671,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--ai-audit",
         dest="run_ai_audit",
         action="store_true",
-        help="Bật Giai đoạn 4 (dùng Gemma 4 E2B đối chiếu và so sánh độc lập, không thay đổi kết quả GĐ 3).",
+        help="Bật Giai đoạn 4 (dùng AI đối chiếu và so sánh độc lập, không thay đổi kết quả GĐ 3).",
     )
     audit_group.add_argument(
         "--no-ai-audit",
         "--skip-audit",
         dest="run_ai_audit",
         action="store_false",
-        help="Tắt Giai đoạn 4 (mặc định tắt — bỏ qua bước đối chiếu bằng Gemma 4 E2B).",
+        help="Tắt Giai đoạn 4 (mặc định tắt — bỏ qua bước đối chiếu AI).",
     )
     parser.set_defaults(run_ai_audit=False)
     parser.add_argument("--audit-limit", type=int, default=None, help="Giới hạn số comment đối chiếu.")
@@ -1489,6 +1688,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=["all", "uncertain"],
         help="Phạm vi Giai đoạn 4 khi bật: uncertain (mặc định — lọc các ca bất đồng/mỉa mai/top like) hoặc all (toàn bộ).",
     )
+    parser.add_argument(
+        "--no-audit-cache",
+        dest="use_audit_cache",
+        action="store_false",
+        help="Tắt đọc/ghi cache thẩm định AI (audit_cache.json) trong thư mục dữ liệu.",
+    )
+    parser.set_defaults(use_audit_cache=True)
     parser.add_argument("--max-comments", type=int, default=500, help="Số comment tối đa khi crawl.")
     parser.add_argument("--no-replies", action="store_true", help="Không thu thập bình luận trả lời (reply).")
     parser.add_argument(
@@ -1527,19 +1733,35 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--engine",
         default="hybrid",
         choices=["hybrid", "classical", "1", "2"],
-        help="Chế độ Giai đoạn 3: 1/classical (ML truyền thống) hoặc 2/hybrid (như hiện tại: ML v3 + Deep Learning).",
+        help="Chế độ Giai đoạn 3: 1/classical (Classical ML Ensemble + Từ điển & Luật) hoặc 2/hybrid (mặc định: Deep Learning + Classical ML Ensemble + Từ điển & Luật).",
     )
     parser.add_argument(
         "--full-models",
         action="store_true",
-        help="Chạy và xuất đầy đủ tất cả 10+1 mô hình Classical ML (mặc định chỉ chạy 5 đại diện + Ensemble để gọn và nhanh).",
+        help="Chạy và xuất đầy đủ tất cả mô hình Classical ML mở rộng (mặc định chỉ chạy Core Ensemble để gọn và nhanh).",
     )
     parser.add_argument(
         "--retrain-ml",
         action="store_true",
-        help="Huấn luyện lại cụm mô hình Classical ML v3 (VI & EN) trước khi chạy.",
+        help="Huấn luyện lại cụm mô hình Classical ML (VI & EN) trước khi chạy.",
     )
-    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=["auto", "cuda", "mps", "cpu", "cpu_int8"],
+        help="Thiết bị chạy Deep Learning (mặc định: auto — tự phát hiện CUDA/MPS/CPU).",
+    )
+    parser.add_argument(
+        "--cpu-quantize",
+        action="store_true",
+        help="Bật lượng tử hóa INT8 cho mô hình Transformer khi chạy trên CPU.",
+    )
+    parser.add_argument(
+        "--min-dl-lang-count",
+        type=int,
+        default=5,
+        help="Số bình luận tối thiểu theo từng ngôn ngữ (VI/EN) để kích hoạt Deep Learning (mặc định: 5).",
+    )
     parser.add_argument(
         "--gemini-model",
         default=None,
@@ -1569,12 +1791,28 @@ def main() -> None:
     args = parser.parse_args()
 
     engine_mode = normalize_engine_mode(args.engine)
+    runtime_profile = detect_runtime_profile(
+        requested_device=args.device,
+        cpu_quantize=args.cpu_quantize,
+    )
+    apply_cpu_thread_settings(runtime_profile)
+
+    shared_llm_client = LLMClient(
+        ollama_url=args.ollama_url,
+        model_name=args.ollama_model,
+        gemini_model=args.gemini_model,
+        env_path=args.env_file,
+    )
     analyzer = MediaAnalyzer(
         ollama_url=args.ollama_url,
         model_name=args.ollama_model,
         whisper_model=args.whisper_model,
+        whisper_device=runtime_profile.whisper_device,
+        whisper_compute_type=runtime_profile.whisper_compute_type,
+        whisper_beam_size=runtime_profile.whisper_beam_size,
         gemini_model=args.gemini_model,
         env_path=args.env_file,
+        llm_client=shared_llm_client,
     )
     comment_analyzer = CommentAnalyzer(
         visobert_model=args.visobert_model,
@@ -1585,6 +1823,9 @@ def main() -> None:
         engine_mode=engine_mode,
         full_models=args.full_models,
         device=args.device,
+        cpu_quantize=args.cpu_quantize,
+        min_dl_lang_count=args.min_dl_lang_count,
+        runtime_profile=runtime_profile,
     )
     if args.retrain_ml:
         comment_analyzer.classical_suite.load_or_train("vi", force_retrain=True)
@@ -1594,11 +1835,14 @@ def main() -> None:
         model_name=args.ollama_model,
         gemini_model=args.gemini_model,
         env_path=args.env_file,
+        llm_client=shared_llm_client,
     )
     pipeline = SentimentPipeline(
         media_analyzer=analyzer,
         comment_analyzer=comment_analyzer,
         ai_auditor=auditor,
+        runtime_profile=runtime_profile,
+        llm_client=shared_llm_client,
     )
 
     report = pipeline.run(
@@ -1611,6 +1855,7 @@ def main() -> None:
         run_ai_audit=args.run_ai_audit,
         audit_limit=args.audit_limit,
         audit_scope=args.audit_scope,
+        use_audit_cache=args.use_audit_cache,
         engine_mode=engine_mode,
         full_models=args.full_models,
         max_comments=args.max_comments,
@@ -1623,6 +1868,7 @@ def main() -> None:
         deduplicate_stats=args.deduplicate_stats,
         data_dir=args.data_dir,
         output_dir=args.output,
+        save_chart=args.save_chart,
     )
 
     if report.get("prepare_only"):
@@ -1632,7 +1878,7 @@ def main() -> None:
         return
 
     if report.get("pipeline_stages"):
-        print(f"\n=== TIẾN TRÌNH 4 GIAI ĐOẠN (Tổng: {report.get('total_duration_sec', 0)}s) ===")
+        print(f"\n=== TIẾN TRÌNH PIPELINE (Tổng: {report.get('total_duration_sec', 0)}s) ===")
         df_stages = pd.DataFrame(
             [
                 {
@@ -1684,10 +1930,6 @@ def main() -> None:
                 f"Polarity nhóm bám sát: {ot['on_topic_polarity_percentages']}"
             )
 
-        if args.save_chart:
-            fig = plot_overview_dashboard(report, save_path=args.save_chart)
-            plt.close(fig)
-
     comp = report.get("model_comparison") or {}
     if comp.get("polarity_models"):
         print("\n=== SO SÁNH CÁC MÔ HÌNH ===")
@@ -1700,6 +1942,8 @@ def main() -> None:
                 "pos_pct",
                 "neu_pct",
                 "neg_pct",
+                "agreement_vs_ai_pct",
+                "macro_f1_vs_ai",
                 "agreement_vs_gemma_pct",
                 "macro_f1_vs_gemma",
             ]

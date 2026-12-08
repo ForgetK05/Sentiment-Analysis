@@ -5,7 +5,37 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.models.classical_ml import EMOTION_VI_MAP, POLARITY_MODEL_META
+from src.models.classical_ml import EMOTION_LABELS, EMOTION_VI_MAP, POLARITY_MODEL_META
+
+EMOTION_COLOR_MAP: dict[str, str] = {
+    "Enjoyment": "#22c55e",
+    "Other": "#94a3b8",
+    "Surprise": "#f59e0b",
+    "Sadness": "#3b82f6",
+    "Fear": "#8b5cf6",
+    "Disgust": "#ea580c",
+    "Anger": "#ef4444",
+}
+
+_EMOTION_VI_TO_KEY: dict[str, str] = {v: k for k, v in EMOTION_VI_MAP.items()}
+
+_MODEL_VOTE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("PhoBERT (VI)", "pred_phobert", "dl"),
+    ("ViSoBERT (Social VI)", "pred_visobert", "dl"),
+    ("Twitter-RoBERTa (EN)", "pred_roberta", "dl"),
+    ("ML Meta-Ensemble", "pred_ml_ensemble", "ml"),
+    ("Logistic Regression", "pred_lr", "ml"),
+    ("Ridge Classifier", "pred_ridge", "ml"),
+    ("SGD Classifier", "pred_sgd", "ml"),
+    ("Linear SVM", "pred_svm", "ml"),
+    ("NBSVM", "pred_nbsvm", "ml"),
+    ("Complement NB", "pred_cnb", "ml"),
+    ("Multinomial NB", "pred_nb", "ml"),
+    ("RBF Kernel SVM", "pred_rbf_svm", "ml"),
+    ("Random Forest", "pred_rf", "ml"),
+    ("HistGradientBoosting", "pred_tree", "ml"),
+    ("Bilingual Lexicon + Rules", "pred_lexicon", "rule"),
+)
 
 
 def _esc(val: Any) -> str:
@@ -40,6 +70,222 @@ def _fmt_time(sec: Any) -> str:
     return f"{val:.2f} s"
 
 
+def _row_ai_agreement(row: dict[str, Any]) -> float | None:
+    val = row.get("agreement_vs_ai_pct")
+    if val is None:
+        val = row.get("agreement_vs_gemma_pct")
+    return float(val) if val is not None else None
+
+
+def _row_ai_macro_f1(row: dict[str, Any]) -> float | None:
+    val = row.get("macro_f1_vs_ai")
+    if val is None:
+        val = row.get("macro_f1_vs_gemma")
+    return float(val) if val is not None else None
+
+
+def _row_ai_kappa(row: dict[str, Any]) -> float | None:
+    val = row.get("cohen_kappa_vs_ai")
+    if val is None:
+        val = row.get("cohen_kappa_vs_gemma")
+    return float(val) if val is not None else None
+
+
+def _is_reference_row(row: dict[str, Any]) -> bool:
+    return str(row.get("tier", "")) == "reference" or str(row.get("model_key", "")) in {
+        "gemma4",
+        "gemma4_emo",
+    }
+
+
+def _resolve_emotion_color(emotion_key_or_vi: str) -> str:
+    raw = str(emotion_key_or_vi or "").strip()
+    if raw in EMOTION_COLOR_MAP:
+        return EMOTION_COLOR_MAP[raw]
+    mapped = _EMOTION_VI_TO_KEY.get(raw)
+    if mapped and mapped in EMOTION_COLOR_MAP:
+        return EMOTION_COLOR_MAP[mapped]
+    return "#94a3b8"
+
+
+def _tier_display_label(row: dict[str, Any]) -> str:
+    m_key = str(row.get("model_key", ""))
+    tier = str(row.get("tier", "base"))
+    if tier == "system" or m_key == "system_main":
+        return "Hệ thống chính"
+    if m_key in {"phobert", "visobert", "roberta", "dl_emotion"} or "Deep Learning" in str(
+        row.get("family", "")
+    ):
+        return "Deep Learning"
+    if m_key == "ml_ensemble" or tier == "ensemble":
+        return "Classical ML (Tổ hợp)"
+    if m_key == "lexicon":
+        return "Từ điển & Luật"
+    return "Classical ML (Cơ sở)"
+
+
+def _svg_horizontal_bars(
+    items: Sequence[dict[str, Any]],
+    width: int = 520,
+    bar_height: int = 20,
+    row_gap: int = 12,
+    label_width: int = 148,
+    value_width: int = 104,
+) -> str:
+    """Render an offline responsive inline SVG horizontal bar chart."""
+    if not items:
+        return "<p class='muted'>Không có dữ liệu biểu đồ.</p>"
+
+    row_step = bar_height + row_gap
+    pad_top = 8
+    pad_bottom = 6
+    track_x = label_width + 8
+    track_w = max(80, width - track_x - value_width - 8)
+    height = pad_top + len(items) * row_step - row_gap + pad_bottom
+    max_val = max((float(it.get("max_value") or it.get("value") or 0.0) for it in items), default=1.0)
+    if max_val <= 0:
+        max_val = 1.0
+
+    rows_svg: list[str] = []
+    for idx, it in enumerate(items):
+        y = pad_top + idx * row_step
+        val = max(0.0, float(it.get("value") or 0.0))
+        local_max = float(it.get("max_value") or max_val) or 1.0
+        ratio = max(0.0, min(1.0, val / local_max))
+        fill_w = round(track_w * ratio, 1)
+        if val > 0 and fill_w < 3.0:
+            fill_w = 3.0
+        color = _esc(it.get("color") or "#3b82f6")
+        label = _esc(it.get("label") or "")
+        val_txt = _esc(it.get("value_text") or f"{val:.1f}")
+        tooltip = _esc(it.get("tooltip") or f"{it.get('label', '')}: {it.get('value_text', '')}")
+        text_y = y + bar_height * 0.68
+        rows_svg.append(
+            f'<g>'
+            f'<title>{tooltip}</title>'
+            f'<text x="0" y="{text_y:.1f}" font-size="12.5" font-weight="600" fill="#1e293b">{label}</text>'
+            f'<rect x="{track_x}" y="{y}" width="{track_w}" height="{bar_height}" rx="6" fill="#f1f5f9" />'
+            f'<rect x="{track_x}" y="{y}" width="{fill_w}" height="{bar_height}" rx="6" fill="{color}" />'
+            f'<text x="{track_x + track_w + 10}" y="{text_y:.1f}" font-size="12" font-weight="600" '
+            f'fill="#475569" font-variant-numeric="tabular-nums">{val_txt}</text>'
+            f'</g>'
+        )
+
+    return (
+        f'<svg class="svg-chart" viewBox="0 0 {width} {height}" width="100%" '
+        f'role="img" aria-label="Biểu đồ cột ngang">'
+        f'{"".join(rows_svg)}'
+        f'</svg>'
+    )
+
+
+def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
+    """Render confidence buckets stacked by POS/NEU/NEG as an inline SVG."""
+    buckets = list((conf_dist or {}).get("buckets") or [])
+    if not buckets:
+        return "<p class='muted'>Chưa có dữ liệu phân bố độ tin cậy.</p>"
+
+    width = 520
+    bar_height = 22
+    row_gap = 14
+    label_width = 152
+    value_width = 96
+    track_x = label_width + 8
+    track_w = max(80, width - track_x - value_width - 8)
+    pad_top = 8
+    pad_bottom = 6
+    row_step = bar_height + row_gap
+    height = pad_top + len(buckets) * row_step - row_gap + pad_bottom
+
+    grand_total = sum(int(b.get("total", 0) or 0) for b in buckets) or 1
+    max_bucket = max((int(b.get("total", 0) or 0) for b in buckets), default=1) or 1
+
+    rows_svg: list[str] = []
+    for idx, b in enumerate(buckets):
+        y = pad_top + idx * row_step
+        pos_c = int(b.get("pos", 0) or 0)
+        neu_c = int(b.get("neu", 0) or 0)
+        neg_c = int(b.get("neg", 0) or 0)
+        tot = int(b.get("total", 0) or (pos_c + neu_c + neg_c))
+        pct_all = round(tot * 100.0 / grand_total, 1)
+        scale_w = track_w * (tot / max_bucket)
+
+        w_pos = (scale_w * pos_c / tot) if tot > 0 else 0.0
+        w_neu = (scale_w * neu_c / tot) if tot > 0 else 0.0
+        w_neg = (scale_w * neg_c / tot) if tot > 0 else 0.0
+
+        x_pos = track_x
+        x_neu = x_pos + w_pos
+        x_neg = x_neu + w_neu
+        lbl = _esc(b.get("label") or b.get("key") or "")
+        tooltip = _esc(f"{b.get('label', '')}: {tot} ({pct_all}%) — POS {pos_c} | NEU {neu_c} | NEG {neg_c}")
+        text_y = y + bar_height * 0.68
+
+        segs = [
+            f'<rect x="{track_x}" y="{y}" width="{track_w}" height="{bar_height}" rx="6" fill="#f1f5f9" />'
+        ]
+        if w_pos > 0:
+            segs.append(f'<rect x="{x_pos:.1f}" y="{y}" width="{w_pos:.1f}" height="{bar_height}" fill="#22c55e" />')
+        if w_neu > 0:
+            segs.append(f'<rect x="{x_neu:.1f}" y="{y}" width="{w_neu:.1f}" height="{bar_height}" fill="#94a3b8" />')
+        if w_neg > 0:
+            segs.append(f'<rect x="{x_neg:.1f}" y="{y}" width="{w_neg:.1f}" height="{bar_height}" fill="#ef4444" />')
+
+        rows_svg.append(
+            f'<g>'
+            f'<title>{tooltip}</title>'
+            f'<text x="0" y="{text_y:.1f}" font-size="12.5" font-weight="600" fill="#1e293b">{lbl}</text>'
+            f'{"".join(segs)}'
+            f'<text x="{track_x + track_w + 10}" y="{text_y:.1f}" font-size="12" font-weight="600" '
+            f'fill="#475569" font-variant-numeric="tabular-nums">{tot} ({pct_all:.1f}%)</text>'
+            f'</g>'
+        )
+
+    return (
+        f'<svg class="svg-chart" viewBox="0 0 {width} {height}" width="100%" '
+        f'role="img" aria-label="Phân bố độ tin cậy theo sắc thái">'
+        f'{"".join(rows_svg)}'
+        f'</svg>'
+    )
+
+
+def _fallback_confidence_distribution(analyzed: Sequence[Any]) -> dict[str, Any]:
+    buckets = [
+        {"key": "high", "label": "Cao (≥80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+        {"key": "medium", "label": "Trung bình (65–80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+        {"key": "review", "label": "Cần rà soát (<65%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+    ]
+    agree_cnt = 0
+    comparable_cnt = 0
+    for a in analyzed:
+        conf = float(getattr(a, "polarity_confidence", 0.0) or 0.0)
+        if conf >= 0.80:
+            bucket = buckets[0]
+        elif conf >= 0.65:
+            bucket = buckets[1]
+        else:
+            bucket = buckets[2]
+        pol = str(getattr(a, "polarity_label", "NEU") or "NEU")
+        if pol == "POS":
+            bucket["pos"] += 1
+        elif pol == "NEG":
+            bucket["neg"] += 1
+        else:
+            bucket["neu"] += 1
+        bucket["total"] += 1
+
+        branch_pred = str(
+            getattr(a, "pred_dl_primary", "") or getattr(a, "pred_ml_ensemble", "") or ""
+        )
+        if branch_pred:
+            comparable_cnt += 1
+            if branch_pred == pol:
+                agree_cnt += 1
+
+    branch_pct = round(agree_cnt * 100.0 / comparable_cnt, 2) if comparable_cnt > 0 else 0.0
+    return {"buckets": buckets, "branch_agreement_pct": branch_pct}
+
+
 def _compute_agreement_matrix(
     analyzed: Sequence[Any],
     pol_rows: Sequence[dict[str, Any]],
@@ -61,7 +307,7 @@ def _compute_agreement_matrix(
         "phobert": ("PhoBERT", "pred_phobert"),
         "visobert": ("ViSoBERT", "pred_visobert"),
         "roberta": ("RoBERTa", "pred_roberta"),
-        "system_main": ("Chính", "polarity_label"),
+        "system_main": ("Hệ thống", "polarity_label"),
     }
     active_cols: list[tuple[str, list[str]]] = []
     seen_keys: set[str] = set()
@@ -71,6 +317,14 @@ def _compute_agreement_matrix(
             continue
         short_lbl, attr = attr_by_key[key]
         vals = [str(getattr(a, attr, "") or "") for a in analyzed]
+        if not any(vals) and key in {"phobert", "roberta"}:
+            target_lang = "vi" if key == "phobert" else "en"
+            vals = [
+                str(getattr(a, "pred_dl_primary", "") or "")
+                if str(getattr(a, "language", "") or "") == target_lang
+                else ""
+                for a in analyzed
+            ]
         if any(vals):
             seen_keys.add(key)
             active_cols.append((short_lbl, vals))
@@ -93,9 +347,119 @@ def _compute_agreement_matrix(
     return {"labels": labels, "matrix": matrix}
 
 
-def _build_family_cards_data(
+def _build_branch_summary_cards(
     report: dict[str, Any],
+    analyzed: Sequence[Any],
 ) -> list[dict[str, Any]]:
+    """Build 3-4 clean architectural branch summary cards for Section 4."""
+    comp = report.get("model_comparison") or {}
+    pol_rows = [r for r in (comp.get("polarity_models") or []) if not _is_reference_row(r)]
+    by_key = {str(r.get("model_key", "")): r for r in pol_rows}
+
+    cards: list[dict[str, Any]] = []
+
+    sys_row = by_key.get("system_main")
+    if sys_row:
+        cards.append(
+            {
+                "tier_label": "Hệ thống chính",
+                "badge_cls": "badge-green",
+                "color": "#16a34a",
+                "title": str(sys_row.get("model") or "Hệ thống chính"),
+                "desc": "Tổ hợp có trọng số theo độ tin cậy từ các nhánh mạnh nhất kèm đồng bộ cảm xúc & ngữ cảnh video.",
+                "pos_pct": float(sys_row.get("pos_pct", 0.0)),
+                "neu_pct": float(sys_row.get("neu_pct", 0.0)),
+                "neg_pct": float(sys_row.get("neg_pct", 0.0)),
+                "time_str": _fmt_time(sys_row.get("inference_time_sec")),
+                "agreement": _row_ai_agreement(sys_row),
+                "n_samples": int(sys_row.get("total_comments", 0) or 0),
+            }
+        )
+
+    dl_rows = [
+        r for r in pol_rows if str(r.get("model_key", "")) in {"phobert", "visobert", "roberta"}
+    ]
+    if dl_rows:
+        dl_names = " + ".join(str(r.get("model", "")) for r in dl_rows)
+        dl_time = sum(float(r.get("inference_time_sec") or 0.0) for r in dl_rows)
+        primary_preds = [
+            str(
+                getattr(a, "pred_dl_primary", "")
+                or getattr(a, "pred_phobert", "")
+                or getattr(a, "pred_roberta", "")
+                or ""
+            )
+            for a in analyzed
+        ]
+        valid_dl = [p for p in primary_preds if p]
+        if valid_dl:
+            n_dl = len(valid_dl)
+            pos_pct = round(sum(1 for p in valid_dl if p == "POS") * 100.0 / n_dl, 2)
+            neu_pct = round(sum(1 for p in valid_dl if p == "NEU") * 100.0 / n_dl, 2)
+            neg_pct = round(sum(1 for p in valid_dl if p == "NEG") * 100.0 / n_dl, 2)
+        else:
+            ref_dl = dl_rows[0]
+            n_dl = int(ref_dl.get("total_comments", 0) or 0)
+            pos_pct = float(ref_dl.get("pos_pct", 0.0))
+            neu_pct = float(ref_dl.get("neu_pct", 0.0))
+            neg_pct = float(ref_dl.get("neg_pct", 0.0))
+        ag_vals = [ag for ag in (_row_ai_agreement(r) for r in dl_rows) if ag is not None]
+        cards.append(
+            {
+                "tier_label": "Tầng 1 · Deep Learning",
+                "badge_cls": "badge-pink",
+                "color": "#ec4899",
+                "title": dl_names,
+                "desc": "Các mô hình Transformer chuyên sâu ngữ cảnh cho Tiếng Việt (PhoBERT/ViSoBERT) và Tiếng Anh (Twitter-RoBERTa).",
+                "pos_pct": pos_pct,
+                "neu_pct": neu_pct,
+                "neg_pct": neg_pct,
+                "time_str": _fmt_time(dl_time) if dl_time > 0 else "—",
+                "agreement": round(sum(ag_vals) / len(ag_vals), 1) if ag_vals else None,
+                "n_samples": n_dl,
+            }
+        )
+
+    ens_row = by_key.get("ml_ensemble")
+    if ens_row:
+        cards.append(
+            {
+                "tier_label": "Tầng 2 · Classical ML Meta-Ensemble",
+                "badge_cls": "badge-blue",
+                "color": "#2563eb",
+                "title": str(ens_row.get("model") or "Classical ML Meta-Ensemble"),
+                "desc": "Tổ hợp OOF Stacking từ các mô hình tuyến tính, SVM và Naive Bayes trên đặc trưng TF-IDF + tín hiệu MXH.",
+                "pos_pct": float(ens_row.get("pos_pct", 0.0)),
+                "neu_pct": float(ens_row.get("neu_pct", 0.0)),
+                "neg_pct": float(ens_row.get("neg_pct", 0.0)),
+                "time_str": _fmt_time(ens_row.get("inference_time_sec")),
+                "agreement": _row_ai_agreement(ens_row),
+                "n_samples": int(ens_row.get("total_comments", 0) or 0),
+            }
+        )
+
+    lex_row = by_key.get("lexicon")
+    if lex_row:
+        cards.append(
+            {
+                "tier_label": "Tầng 3 · Từ điển & Luật",
+                "badge_cls": "badge-gray",
+                "color": "#64748b",
+                "title": str(lex_row.get("model") or "Bilingual Lexicon + Rules"),
+                "desc": "Bộ từ điển sắc thái song ngữ Việt–Anh kết hợp luật đảo chiều phủ định (±2 từ) và từ tăng cường.",
+                "pos_pct": float(lex_row.get("pos_pct", 0.0)),
+                "neu_pct": float(lex_row.get("neu_pct", 0.0)),
+                "neg_pct": float(lex_row.get("neg_pct", 0.0)),
+                "time_str": _fmt_time(lex_row.get("inference_time_sec")),
+                "agreement": _row_ai_agreement(lex_row),
+                "n_samples": int(lex_row.get("total_comments", 0) or 0),
+            }
+        )
+
+    return cards
+
+
+def _build_submodel_cards_data(report: dict[str, Any]) -> list[dict[str, Any]]:
     summary = report.get("sentiment_summary") or {}
     benchmark = summary.get("classical_ml_benchmark") or {}
     lang_counts = summary.get("language_counts") or {}
@@ -107,61 +471,52 @@ def _build_family_cards_data(
     comp = report.get("model_comparison") or {}
     pol_rows = comp.get("polarity_models") or []
 
-    extra_meta: dict[str, dict[str, str]] = {
-        "lexicon": {
-            "family_vi": "Luật & Từ điển (Rule-based)",
-            "family_color": "#64748b",
-            "desc_vi": "Tra từ điển sắc thái Việt–Anh kết hợp luật đảo chiều phủ định (±2 từ) và từ tăng cường.",
-        },
-        "phobert": {
-            "family_vi": "Deep Learning (Transformer VI)",
-            "family_color": "#ec4899",
-            "desc_vi": "PhoBERT phân tích ngữ cảnh câu tiếng Việt đã tách từ bằng Underthesea.",
-        },
-        "visobert": {
-            "family_vi": "Deep Learning (Social VI)",
-            "family_color": "#db2777",
-            "desc_vi": "ViSoBERT huấn luyện chuyên biệt trên bình luận mạng xã hội tiếng Việt.",
-        },
-        "roberta": {
-            "family_vi": "Deep Learning (Transformer EN)",
-            "family_color": "#ec4899",
-            "desc_vi": "Twitter-RoBERTa chuyên xử lý ngôn ngữ mạng xã hội và tiếng lóng tiếng Anh.",
-        },
-        "system_main": {
-            "family_vi": "Hệ thống chính (Final Decision)",
-            "family_color": "#16a34a",
-            "desc_vi": "Tổ hợp có trọng số từ các nhánh tốt nhất kèm đồng bộ cảm xúc & ngữ cảnh video.",
-        },
-    }
-
     cards: list[dict[str, Any]] = []
     for row in pol_rows:
         m_key = str(row.get("model_key", ""))
-        if m_key == "gemma4":
+        if _is_reference_row(row) or m_key in {"system_main", "ml_ensemble", "lexicon", "phobert", "visobert", "roberta"}:
             continue
-        meta = POLARITY_MODEL_META.get(m_key) or extra_meta.get(m_key) or {}
+        meta = POLARITY_MODEL_META.get(m_key) or {}
         bench_item = pol_bench.get(m_key) or {}
         macro_f1 = bench_item.get("macro_f1")
         cards.append(
             {
                 "model_key": m_key,
-                "tier": row.get("tier", "base"),
                 "model": row.get("model", m_key),
-                "family": row.get("family", ""),
-                "family_vi": meta.get("family_vi", row.get("family", "")),
+                "family_vi": meta.get("family_vi", "Classical ML"),
                 "color": meta.get("family_color", "#2563eb"),
-                "desc_vi": meta.get("desc_vi", "Mô hình phân loại sắc thái bình luận."),
+                "desc_vi": meta.get("desc_vi", "Mô hình phân loại sắc thái Classical ML."),
                 "dom_lang": dom_lang.upper(),
                 "bench_macro_f1": round(float(macro_f1) * 100.0, 1) if macro_f1 is not None else None,
                 "pos_pct": float(row.get("pos_pct", 0.0)),
                 "neu_pct": float(row.get("neu_pct", 0.0)),
                 "neg_pct": float(row.get("neg_pct", 0.0)),
                 "time_str": _fmt_time(row.get("inference_time_sec")),
-                "agreement_gemma": row.get("agreement_vs_gemma_pct"),
+                "agreement_ai": _row_ai_agreement(row),
             }
         )
     return cards
+
+
+def _has_meaningful_disagreement(a: Any) -> bool:
+    """Flag disagreement only across major branches or DL models, not weak-model noise."""
+    sys_lbl = str(getattr(a, "polarity_label", "") or "").strip()
+    dl_primary = str(
+        getattr(a, "pred_dl_primary", "")
+        or getattr(a, "pred_phobert", "")
+        or getattr(a, "pred_roberta", "")
+        or ""
+    ).strip()
+    ml_ens = str(getattr(a, "pred_ml_ensemble", "") or "").strip()
+    visobert = str(getattr(a, "pred_visobert", "") or "").strip()
+    phobert = str(getattr(a, "pred_phobert", "") or "").strip()
+
+    branch_labels = {lbl for lbl in (dl_primary, ml_ens, sys_lbl) if lbl}
+    if len(branch_labels) > 1:
+        return True
+    if visobert and phobert and visobert != phobert:
+        return True
+    return False
 
 
 def _build_xray_items(
@@ -186,12 +541,13 @@ def _build_xray_items(
         key=lambda pair: int(getattr(pair[1], "likes", 0) or 0),
         reverse=True,
     )
-    indexed_pairs: list[tuple[int, Any]] = []
+    indexed_pairs: list[tuple[int, Any, bool]] = []
     for index, comment in roots:
-        indexed_pairs.append((index, comment))
+        indexed_pairs.append((index, comment, False))
         comment_id = str(getattr(comment, "comment_id", "") or "").strip()
-        if comment_id:
-            indexed_pairs.extend(replies_by_parent.pop(comment_id, []))
+        if comment_id and comment_id in replies_by_parent:
+            for r_idx, r_comment in replies_by_parent.pop(comment_id, []):
+                indexed_pairs.append((r_idx, r_comment, True))
 
     for replies in replies_by_parent.values():
         orphan_replies.extend(replies)
@@ -199,43 +555,43 @@ def _build_xray_items(
         key=lambda pair: int(getattr(pair[1], "likes", 0) or 0),
         reverse=True,
     )
-    indexed_pairs.extend(orphan_replies)
-
-    model_fields: tuple[tuple[str, str], ...] = (
-        ("CNB (Generative)", "pred_cnb"),
-        ("NB (Generative)", "pred_nb"),
-        ("LR (Linear)", "pred_lr"),
-        ("Ridge (Linear)", "pred_ridge"),
-        ("SGD (Linear)", "pred_sgd"),
-        ("LinearSVM (SVM)", "pred_svm"),
-        ("NBSVM (SVM)", "pred_nbsvm"),
-        ("RBF-SVM (SVM)", "pred_rbf_svm"),
-        ("RandomForest (Bagging)", "pred_rf"),
-        ("HistGB (Boosting)", "pred_tree"),
-        ("ML Meta-Ensemble", "pred_ml_ensemble"),
-        ("Lexicon (Rule)", "pred_lexicon"),
-        ("PhoBERT (DL-VI)", "pred_phobert"),
-        ("ViSoBERT (DL-VI)", "pred_visobert"),
-        ("RoBERTa (DL-EN)", "pred_roberta"),
-    )
+    for r_idx, r_comment in orphan_replies:
+        indexed_pairs.append((r_idx, r_comment, True))
 
     items: list[dict[str, Any]] = []
-    for stt, (orig_idx, a) in enumerate(indexed_pairs, start=1):
-        votes: list[dict[str, str]] = []
-        base_labels: set[str] = set()
-        for label_name, attr in model_fields:
+    for stt, (orig_idx, a, is_reply_flag) in enumerate(indexed_pairs, start=1):
+        votes_dl: list[dict[str, str]] = []
+        votes_ml: list[dict[str, str]] = []
+        votes_rule: list[dict[str, str]] = []
+        seen_attrs: set[str] = set()
+
+        for label_name, attr, tier in _MODEL_VOTE_SPECS:
+            if attr in seen_attrs:
+                continue
             val = str(getattr(a, attr, "") or "").strip()
-            if val:
-                votes.append({"name": label_name, "pred": val})
-                if attr not in {"pred_ml_ensemble"}:
-                    base_labels.add(val)
+            if not val and attr == "pred_phobert" and str(getattr(a, "language", "") or "") == "vi":
+                val = str(getattr(a, "pred_dl_primary", "") or "").strip()
+            if not val and attr == "pred_roberta" and str(getattr(a, "language", "") or "") == "en":
+                val = str(getattr(a, "pred_dl_primary", "") or "").strip()
+            if not val:
+                continue
+            seen_attrs.add(attr)
+            entry = {"name": label_name, "pred": val}
+            if tier == "dl":
+                votes_dl.append(entry)
+            elif tier == "ml":
+                votes_ml.append(entry)
+            else:
+                votes_rule.append(entry)
 
         g = audit_map.get(orig_idx)
         g_audited = bool(g and getattr(g, "gemma_audited", False))
         probs = getattr(a, "polarity_probs", None) or {}
+        emo_lbl = str(getattr(a, "emotion_label", "Other") or "Other")
         items.append(
             {
                 "stt": stt,
+                "is_reply": bool(is_reply_flag),
                 "username": str(getattr(a, "username", "") or ""),
                 "likes": int(getattr(a, "likes", 0) or 0),
                 "reply_count": int(getattr(a, "reply_count", 0) or 0),
@@ -246,22 +602,24 @@ def _build_xray_items(
                 "polarity_label": str(getattr(a, "polarity_label", "NEU") or "NEU"),
                 "polarity_vi": str(getattr(a, "polarity_vi", "") or ""),
                 "polarity_confidence": round(float(getattr(a, "polarity_confidence", 0.0) or 0.0) * 100.0, 1),
-                "polarity_score": float(getattr(a, "polarity_score", 0.0) or 0.0),
+                "polarity_score": round(float(getattr(a, "polarity_score", 0.0) or 0.0), 4),
                 "score_POS": round(float(probs.get("POS", 0.0) or 0.0) * 100.0, 1),
                 "score_NEU": round(float(probs.get("NEU", 0.0) or 0.0) * 100.0, 1),
                 "score_NEG": round(float(probs.get("NEG", 0.0) or 0.0) * 100.0, 1),
-                "emotion_label": str(getattr(a, "emotion_label", "Other") or "Other"),
+                "emotion_label": emo_lbl,
                 "emotion_vi": str(getattr(a, "emotion_vi", "") or ""),
+                "emotion_color": _resolve_emotion_color(emo_lbl),
                 "emotion_confidence": round(float(getattr(a, "emotion_confidence", 0.0) or 0.0) * 100.0, 1),
-                "emotion_ml_label": str(getattr(a, "emotion_ml_label", "") or ""),
                 "is_on_topic": bool(getattr(a, "is_on_topic", False)),
                 "context_relevance": round(float(getattr(a, "context_relevance", 0.0) or 0.0), 3),
                 "matched_video_terms": list(getattr(a, "matched_video_terms", []) or []),
                 "context_alignment": str(getattr(a, "context_alignment", "") or ""),
                 "needs_audit": bool(getattr(a, "needs_audit", False)),
                 "has_sarcasm_signal": bool(getattr(a, "has_sarcasm_signal", False)),
-                "has_disagreement": len(base_labels) > 1,
-                "votes": votes,
+                "has_disagreement": _has_meaningful_disagreement(a),
+                "votes_dl": votes_dl,
+                "votes_ml": votes_ml,
+                "votes_rule": votes_rule,
                 "gemma_audited": g_audited,
                 "gemma_polarity": str(getattr(g, "gemma_polarity", "") or "") if g_audited else "",
                 "gemma_emotion_vi": str(getattr(g, "gemma_emotion_vi", "") or "") if g_audited else "",
@@ -272,6 +630,626 @@ def _build_xray_items(
     return items
 
 
+def _is_reference_best_model(
+    best_model: str,
+    pol_rows: Sequence[dict[str, Any]],
+    ai_label: str,
+) -> bool:
+    cleaned = str(best_model or "").strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    ref_names = {"gemma4", "gemma4_emo"}
+    if ai_label.strip():
+        ref_names.add(ai_label.strip().lower())
+    for row in pol_rows:
+        if _is_reference_row(row):
+            name = str(row.get("model", "")).strip().lower()
+            if name:
+                ref_names.add(name)
+    if low in ref_names:
+        return True
+    if "thẩm định ngữ cảnh" in low or "multimodal llm reference" in low:
+        return True
+    if ai_label.strip() and ai_label.strip().lower() in low:
+        return True
+    return False
+
+
+def _render_top_examples_html(top_examples: dict[str, Any]) -> str:
+    cols = (
+        ("POS", "Tích cực tiêu biểu", "col-pos", "badge-green"),
+        ("NEU", "Trung tính tiêu biểu", "col-neu", "badge-gray"),
+        ("NEG", "Tiêu cực tiêu biểu", "col-neg", "badge-red"),
+    )
+    out: list[str] = []
+    for key, title, col_cls, badge_cls in cols:
+        raw_items = list(top_examples.get(key) or [])
+        sorted_items = sorted(
+            raw_items,
+            key=lambda x: int(x.get("likes", 0) or 0),
+            reverse=True,
+        )
+        if not sorted_items:
+            cards_html = "<p class='muted'>Chưa có bình luận tiêu biểu trong nhóm này.</p>"
+        else:
+            card_parts: list[str] = []
+            for ex in sorted_items:
+                likes = int(ex.get("likes", 0) or 0)
+                emo_txt = str(ex.get("emotion") or "Trung tính / Khác")
+                emo_color = _resolve_emotion_color(emo_txt)
+                lang = str(ex.get("language") or "vi").upper()
+                conf = float(ex.get("confidence", 0.0) or 0.0)
+                conf_pct = round(conf * 100.0 if conf <= 1.0 else conf, 1)
+                comment_txt = str(ex.get("comment") or "")
+                card_parts.append(
+                    f"""
+                    <div class="ex-card">
+                      <div class="ex-meta">
+                        <span class="ex-likes">👍 {likes:,}</span>
+                        <span class="emo-pill" style="border-color:{_esc(emo_color)};color:{_esc(emo_color)}">
+                          <span class="dot" style="background:{_esc(emo_color)}"></span>{_esc(emo_txt)}
+                        </span>
+                        <span class="ex-sub">{_esc(lang)} · {conf_pct}%</span>
+                      </div>
+                      <div class="ex-text">{_esc(comment_txt)}</div>
+                    </div>
+                    """
+                )
+            cards_html = "".join(card_parts)
+        out.append(
+            f"""
+            <div class="card ex-col {col_cls}">
+              <div class="ex-col-head">
+                <h3>{_esc(title)}</h3>
+                <span class="badge {badge_cls}">{len(sorted_items)} mẫu</span>
+              </div>
+              {cards_html}
+            </div>
+            """
+        )
+    return "".join(out)
+
+
+def _render_benchmark_details_html(
+    benchmark: dict[str, Any],
+    dom_lang: str,
+    full_models: bool,
+    pol_feats_pos: Sequence[dict[str, Any]],
+    pol_feats_neg: Sequence[dict[str, Any]],
+) -> str:
+    lang_block = benchmark.get(dom_lang) or {}
+    pol_bench = lang_block.get("polarity_models") or {}
+    emo_bench = lang_block.get("emotion_models") or {}
+
+    def _bench_rows(bench_map: dict[str, Any], meta_map: dict[str, Any]) -> str:
+        if not bench_map:
+            return "<tr><td colspan='5' class='muted'>Chưa có dữ liệu benchmark offline.</td></tr>"
+        rows: list[str] = []
+        for m_key, metrics in bench_map.items():
+            meta = meta_map.get(m_key, {})
+            name = str(meta.get("display_name") or m_key)
+            acc = float(metrics.get("accuracy", 0.0) or 0.0) * 100.0
+            mf1 = float(metrics.get("macro_f1", 0.0) or 0.0) * 100.0
+            wf1 = float(metrics.get("weighted_f1", 0.0) or 0.0) * 100.0
+            is_ens = m_key in {"ml_ensemble", "emo_ensemble"}
+            row_cls = "row-ensemble" if is_ens else ""
+            rows.append(
+                f"<tr class='{row_cls}'>"
+                f"<td><strong>{_esc(name)}</strong></td>"
+                f"<td>{acc:.2f}%</td>"
+                f"<td><strong>{mf1:.2f}%</strong></td>"
+                f"<td>{wf1:.2f}%</td>"
+                f"</tr>"
+            )
+        return "".join(rows)
+
+    pol_train = lang_block.get("polarity_train_size", "—")
+    pol_test = lang_block.get("polarity_test_size", "—")
+    emo_train = lang_block.get("emotion_train_size", "—")
+    emo_test = lang_block.get("emotion_test_size", "—")
+    scope_note = "Đang chạy đầy đủ 10+1 mô hình" if full_models else "Chế độ tinh gọn (5 đại diện + Ensemble)"
+
+    from src.models.classical_ml import EMOTION_MODEL_META
+
+    return f"""
+    <div class="warn-banner">
+      <strong>⚠️ Lưu ý phạm vi:</strong> Số liệu đo trên tập test chuẩn (không phải video này).
+      Bảng dưới đây phản ánh độ chính xác của các mô hình Classical ML trên bộ dữ liệu kiểm thử chuẩn ({_esc(dom_lang.upper())}) • {_esc(scope_note)}.
+    </div>
+    <div class="grid-2" style="margin-top:12px">
+      <div>
+        <h4 style="margin:0 0 8px">Sắc thái (Polarity) — Train {pol_train} / Test {pol_test}</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
+            <tbody>{_bench_rows(pol_bench, POLARITY_MODEL_META)}</tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <h4 style="margin:0 0 8px">Cảm xúc (Emotion) — Train {emo_train} / Test {emo_test}</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
+            <tbody>{_bench_rows(emo_bench, EMOTION_MODEL_META)}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    """
+
+
+_HTML_CSS = r"""
+:root {
+  --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #64748b;
+  --border: #e2e8f0; --blue: #2563eb; --green: #16a34a; --red: #dc2626;
+  --gray: #64748b; --amber: #d97706;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  background: var(--bg); color: var(--ink); line-height: 1.5; }
+.topbar { position: sticky; top: 0; z-index: 30; background: #0f172a; color: #fff;
+  padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.topbar .title { font-weight: 700; font-size: 15.5px; display: flex; align-items: center; gap: 8px; }
+.topbar .title code { background: #1e293b; color: #93c5fd; padding: 2px 7px; border-radius: 6px; font-size: 13px; }
+.topbar nav { display: flex; flex-wrap: wrap; gap: 14px; }
+.topbar nav a { color: #cbd5e1; text-decoration: none; font-size: 13.5px; font-weight: 500; }
+.topbar nav a:hover { color: #fff; }
+.container { max-width: 1300px; margin: 24px auto; padding: 0 20px 56px; }
+.section { margin-bottom: 32px; scroll-margin-top: 64px; }
+.section-title { font-size: 18.5px; font-weight: 700; margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+.card-title { margin: 0 0 10px; font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.kpi .k-lbl { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; font-weight: 700; }
+.kpi .k-val { font-size: 21px; font-weight: 700; margin-top: 4px; display: flex; align-items: center; gap: 7px; }
+.kpi .k-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.rt-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+.rt-badge { display: inline-flex; align-items: center; gap: 6px; background: #fff; border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 11px; font-size: 12px; color: #334155; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
+.svg-chart { display: block; width: 100%; height: auto; overflow: visible; }
+.legend-inline { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.media-summary-box { background: #f8fafc; border-left: 3px solid var(--blue); border-radius: 6px; padding: 10px 12px; font-size: 13.5px; margin-bottom: 10px; }
+.media-kv { display: grid; grid-template-columns: 1fr; gap: 8px; font-size: 13.5px; }
+.media-note { margin-top: 10px; padding: 9px 12px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; font-size: 13px; color: #1e3a8a; }
+.verdict-box { display: flex; flex-direction: column; gap: 10px; }
+.verdict-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.verdict-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.verdict-lists ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: #334155; }
+.verdict-lists li { margin-bottom: 4px; }
+.lbl { color: var(--muted); font-weight: 600; }
+.muted { color: var(--muted); font-size: 13px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.badge-green { background: #dcfce7; color: #166534; }
+.badge-blue { background: #dbeafe; color: #1e40af; }
+.badge-red { background: #fee2e2; color: #991b1b; }
+.badge-amber { background: #fef3c7; color: #92400e; }
+.badge-pink { background: #fce7f3; color: #9d174d; }
+.badge-gray { background: #f1f5f9; color: #475569; }
+.pill { display: inline-block; background: #f1f5f9; border: 1px solid var(--border); border-radius: 999px;
+  padding: 3px 10px; font-size: 12px; margin: 3px 4px 3px 0; }
+.pill-pos { background: #dcfce7; border-color: #bbf7d0; color: #166534; }
+.pill-neg { background: #fee2e2; border-color: #fecaca; color: #991b1b; }
+.ex-col { display: flex; flex-direction: column; gap: 10px; }
+.ex-col-head { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.ex-col-head h3 { margin: 0; font-size: 15px; }
+.col-pos { border-top: 4px solid #22c55e; }
+.col-neu { border-top: 4px solid #94a3b8; }
+.col-neg { border-top: 4px solid #ef4444; }
+.ex-card { background: #f8fafc; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; }
+.ex-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+.ex-likes { font-weight: 700; color: #0f172a; }
+.ex-sub { color: var(--muted); margin-left: auto; }
+.emo-pill { display: inline-flex; align-items: center; gap: 5px; background: #fff; border: 1px solid var(--border);
+  border-radius: 999px; padding: 1px 8px; font-size: 11.5px; font-weight: 600; }
+.ex-text { font-size: 13.5px; color: #1e293b; word-break: break-word; }
+.xray-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+.xray-controls input { flex: 1 1 240px; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; }
+.xray-controls select { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; }
+.btn-export { padding: 8px 13px; border: 1px solid #2563eb; background: #2563eb; color: #fff; border-radius: 8px;
+  font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.btn-export:hover { background: #1d4ed8; }
+.filter-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.f-btn { border: 1px solid #cbd5e1; background: #fff; padding: 5px 11px; border-radius: 999px; cursor: pointer; font-size: 12.5px; }
+.f-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+.xray-row { cursor: pointer; transition: background .12s; }
+.xray-row:hover { background: #f8fafc; }
+.xray-row td.txt-cell { white-space: normal; min-width: 260px; max-width: 480px; }
+.xray-reply td.txt-cell { padding-left: 24px; border-left: 3px solid #94a3b8; background: #fcfdff; }
+.reply-badge { display: inline-block; background: #e2e8f0; color: #334155; font-size: 11px; font-weight: 700;
+  padding: 1px 6px; border-radius: 5px; margin-right: 6px; }
+.xray-drawer td { white-space: normal; background: #f8fafc; padding: 14px 16px; }
+.xray-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+.tier-votes { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.tier-box { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.tier-box-title { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; text-transform: uppercase; letter-spacing: .02em; }
+.vote-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.vote-chip { border: 1px solid var(--border); background: #f8fafc; border-radius: 7px; padding: 3px 8px; font-size: 12px; }
+.lbl-POS { color: #166534; background: #dcfce7; padding: 1px 6px; border-radius: 5px; font-weight: 700; }
+.lbl-NEU { color: #475569; background: #e2e8f0; padding: 1px 6px; border-radius: 5px; font-weight: 700; }
+.lbl-NEG { color: #991b1b; background: #fee2e2; padding: 1px 6px; border-radius: 5px; font-weight: 700; }
+.pol-meter { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
+.pol-track { position: relative; width: 76px; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; display: inline-block; }
+.pol-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 1.5px; background: #475569; z-index: 2; }
+.pol-fill-pos { position: absolute; left: 50%; top: 0; bottom: 0; background: #22c55e; }
+.pol-fill-neg { position: absolute; top: 0; bottom: 0; background: #ef4444; }
+.pol-val { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pager { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; font-size: 13px; }
+.pager-btns { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pager button, .pager select { padding: 5px 12px; border: 1px solid #cbd5e1; background: #fff; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.pager button:disabled { opacity: 0.45; cursor: not-allowed; }
+.model-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.model-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.model-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.model-fam { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+.model-name { font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+.model-desc { font-size: 12.5px; color: #475569; margin: 8px 0 10px; min-height: 36px; }
+.dist-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: #e2e8f0; }
+.seg-pos { background: #22c55e; } .seg-neu { background: #94a3b8; } .seg-neg { background: #ef4444; }
+.dist-legend { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; margin: 5px 0 8px; }
+.c-pos { color: var(--green); font-weight: 600; } .c-neu { color: var(--gray); font-weight: 600; } .c-neg { color: var(--red); font-weight: 600; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+th { background: #f8fafc; font-weight: 700; color: #334155; }
+.th-tip { cursor: help; text-decoration: underline dotted #94a3b8; text-underline-offset: 3px; }
+.row-ensemble { background: #eff6ff; }
+.row-system { background: #f0fdf4; font-weight: 600; }
+.ref-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; background: #eff6ff; border: 1px solid #bfdbfe;
+  color: #1e3a8a; border-radius: 8px; padding: 7px 12px; font-size: 12.5px; margin-bottom: 10px; }
+details.collapse-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; margin-top: 12px; overflow: hidden; }
+details.collapse-box > summary { padding: 13px 18px; font-weight: 700; font-size: 14.5px; cursor: pointer; list-style: none;
+  display: flex; align-items: center; justify-content: space-between; background: #f8fafc; }
+details.collapse-box > summary::-webkit-details-marker { display: none; }
+details.collapse-box > summary::after { content: "▾ Mở rộng"; font-size: 12px; color: var(--muted); font-weight: 600; }
+details.collapse-box[open] > summary::after { content: "▴ Thu gọn"; }
+.collapse-body { padding: 16px 18px; border-top: 1px solid var(--border); }
+.warn-banner { background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; border-radius: 8px; padding: 10px 14px; font-size: 13px; }
+.heatmap-table th, .heatmap-table td { text-align: center; font-size: 12px; padding: 6px 8px; }
+.heatmap-table tbody th { text-align: left; background: #f8fafc; }
+.hm-na { color: #94a3b8; background: #f8fafc; }
+.feat-row { display: grid; grid-template-columns: 150px 1fr 78px; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12.5px; }
+.feat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feat-track { background: #f1f5f9; height: 10px; border-radius: 999px; overflow: hidden; }
+.feat-fill { height: 100%; border-radius: 999px; }
+.fill-pos { background: #22c55e; } .fill-neg { background: #ef4444; }
+.feat-val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pipeline-flow { display: flex; align-items: stretch; gap: 10px; overflow-x: auto; padding-bottom: 6px; }
+.stage-card { flex: 1 1 210px; min-width: 210px; background: #f8fafc; border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px; display: flex; flex-direction: column; }
+.stage-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.stage-id { font-size: 12px; font-weight: 700; color: var(--blue); }
+.stage-card h4 { margin: 0 0 4px; font-size: 14px; }
+.stage-time { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.stage-summary { font-size: 12.5px; margin: 0 0 8px; color: #334155; }
+.stage-metrics { margin: auto 0 0; padding-left: 16px; font-size: 12px; color: #475569; }
+.stage-arrow { display: flex; align-items: center; font-size: 22px; font-weight: 700; color: #94a3b8; }
+.formula-box { margin-top: 12px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 12px 14px; }
+.formula-row { margin-top: 6px; font-size: 13px; }
+.formula-row code { background: #e2e8f0; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+"""
+
+
+_HTML_SCRIPT = r"""
+(function () {
+  const cfg = JSON.parse(document.getElementById('xray-config').textContent || '{}');
+  const aiLabel = cfg.aiLabel || 'AI';
+  const rawData = JSON.parse(document.getElementById('xray-data').textContent || '[]');
+  let pageSize = 25;
+  let extraVisible = 0;
+  let currentFilter = 'all';
+  let currentSort = 'likes_desc';
+  let currentQuery = '';
+  let currentPage = 1;
+  let openStt = null;
+  let searchTimer = null;
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function polarityBarHtml(score) {
+    const s = Math.max(-1, Math.min(1, Number(score || 0)));
+    const pct = Math.abs(s) * 50;
+    let fill = '';
+    if (s >= 0) {
+      fill = `<span class="pol-fill-pos" style="width:${pct.toFixed(1)}%"></span>`;
+    } else {
+      fill = `<span class="pol-fill-neg" style="left:${(50 - pct).toFixed(1)}%;width:${pct.toFixed(1)}%"></span>`;
+    }
+    const sign = s > 0 ? '+' : '';
+    return `<span class="pol-meter" title="Điểm cực tính [-1.0 .. +1.0]: âm là tiêu cực, 0 là trung tính, dương là tích cực">` +
+      `<span class="pol-track"><span class="pol-center"></span>${fill}</span>` +
+      `<span class="pol-val">${sign}${s.toFixed(2)}</span></span>`;
+  }
+
+  function getFilteredAndSorted() {
+    const q = currentQuery.trim().toLowerCase();
+    const filtered = rawData.filter(item => {
+      if (currentFilter === 'POS' && item.polarity_label !== 'POS') return false;
+      if (currentFilter === 'NEU' && item.polarity_label !== 'NEU') return false;
+      if (currentFilter === 'NEG' && item.polarity_label !== 'NEG') return false;
+      if (currentFilter === 'needs_audit' && !item.needs_audit) return false;
+      if (currentFilter === 'sarcasm' && !item.has_sarcasm_signal && !item.gemma_is_sarcasm) return false;
+      if (currentFilter === 'disagree' && !item.has_disagreement) return false;
+      if (currentFilter === 'on_topic' && !item.is_on_topic) return false;
+      if (currentFilter === 'ai_diff' && !(item.gemma_audited && item.gemma_polarity && item.gemma_polarity !== item.polarity_label)) return false;
+      if (!q) return true;
+      return (
+        item.original_text.toLowerCase().includes(q) ||
+        item.username.toLowerCase().includes(q) ||
+        item.cleaned_text.toLowerCase().includes(q)
+      );
+    });
+
+    if (currentSort === 'likes_desc') {
+      filtered.sort((a, b) => a.stt - b.stt);
+    } else if (currentSort === 'conf_asc') {
+      filtered.sort((a, b) => (a.polarity_confidence - b.polarity_confidence) || (a.stt - b.stt));
+    } else if (currentSort === 'score_desc') {
+      filtered.sort((a, b) => (b.polarity_score - a.polarity_score) || (b.likes - a.likes));
+    } else if (currentSort === 'score_asc') {
+      filtered.sort((a, b) => (a.polarity_score - b.polarity_score) || (b.likes - a.likes));
+    }
+    return filtered;
+  }
+
+  function renderTierVotes(title, votes) {
+    if (!votes || !votes.length) {
+      return `<div class="tier-box"><div class="tier-box-title">${esc(title)}</div><span class="muted">Không chạy nhánh này</span></div>`;
+    }
+    const chips = votes.map(v =>
+      `<div class="vote-chip"><span>${esc(v.name)}:</span> <span class="lbl-${esc(v.pred)}">${esc(v.pred)}</span></div>`
+    ).join('');
+    return `<div class="tier-box"><div class="tier-box-title">${esc(title)}</div><div class="vote-grid">${chips}</div></div>`;
+  }
+
+  function renderDrawer(item) {
+    const terms = item.matched_video_terms.length ? item.matched_video_terms.join(', ') : '—';
+    const gemmaBlock = item.gemma_audited
+      ? `<div style="margin-top:8px;padding:7px 10px;background:#fff;border:1px solid #bfdbfe;border-radius:7px">` +
+        `<strong>${esc(aiLabel)} đối chiếu:</strong> <span class="lbl-${esc(item.gemma_polarity)}">${esc(item.gemma_polarity)}</span> ` +
+        `(${esc(item.gemma_emotion_vi)})${item.gemma_is_sarcasm ? ' · <span class="badge badge-red">Mỉa mai</span>' : ''} — ${esc(item.gemma_reason)}</div>`
+      : '';
+    return `
+      <tr class="xray-drawer"><td colspan="7">
+        <div class="xray-grid">
+          <div>
+            <div><strong>1. Tiền xử lý &amp; Mức độ bám sát video</strong></div>
+            <div style="margin-top:5px;font-size:12.5px">
+              <div><span class="lbl">Làm sạch:</span> ${esc(item.cleaned_text)}</div>
+              <div><span class="lbl">Tách từ:</span> ${esc(item.segmented_text)}</div>
+              <div><span class="lbl">Bám sát video:</span> ${item.is_on_topic ? 'Có' : 'Không'} (điểm liên quan ${item.context_relevance}) | <span class="lbl">Từ khóa khớp:</span> ${esc(terms)}</div>
+              <div><span class="lbl" title="Đánh giá mối liên hệ giữa thái độ bình luận và nội dung video">Mức độ bám sát video:</span> ${esc(item.context_alignment || '—')}</div>
+            </div>
+          </div>
+          <div>
+            <div><strong>2. Kết quả tổ hợp cuối</strong></div>
+            <div style="margin-top:6px">
+              <div class="dist-bar" style="height:12px">
+                <span class="seg-pos" style="width:${item.score_POS}%"></span>
+                <span class="seg-neu" style="width:${item.score_NEU}%"></span>
+                <span class="seg-neg" style="width:${item.score_NEG}%"></span>
+              </div>
+              <div class="dist-legend">
+                <span class="c-pos">POS ${item.score_POS}%</span>
+                <span class="c-neu">NEU ${item.score_NEU}%</span>
+                <span class="c-neg">NEG ${item.score_NEG}%</span>
+              </div>
+              <div style="font-size:12.5px;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+                <span><span class="lbl" title="Điểm cực tính liên tục từ -1.0 (tiêu cực) đến +1.0 (tích cực)">Điểm cực tính:</span> ${polarityBarHtml(item.polarity_score)}</span>
+                <span><span class="lbl">Cảm xúc cuối:</span> <span class="dot" style="background:${esc(item.emotion_color)}"></span> <strong>${esc(item.emotion_vi)}</strong> (${item.emotion_confidence}%)</span>
+              </div>
+              ${gemmaBlock}
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <strong>3. Phiếu bầu mô hình theo 3 tầng kiến trúc:</strong>
+          <div class="tier-votes">
+            ${renderTierVotes('Tầng 1 · Deep Learning', item.votes_dl)}
+            ${renderTierVotes('Tầng 2 · Classical ML', item.votes_ml)}
+            ${renderTierVotes('Tầng 3 · Từ điển & Luật', item.votes_rule)}
+          </div>
+        </div>
+      </td></tr>
+    `;
+  }
+
+  function render() {
+    const filtered = getFilteredAndSorted();
+    const effectiveLimit = pageSize + extraVisible;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > totalPages) currentPage = totalPages;
+    const start = (currentPage - 1) * pageSize;
+    const end = Math.min(filtered.length, start + effectiveLimit);
+    const pageItems = filtered.slice(start, end);
+
+    document.getElementById('xrayCount').textContent =
+      `Hiển thị ${pageItems.length} / ${filtered.length} bình luận khớp điều kiện (Tổng ${rawData.length}). Bấm vào dòng bất kỳ để mở chi tiết.`;
+    document.getElementById('pageInfo').textContent = `Trang ${currentPage} / ${totalPages}`;
+    document.getElementById('prevPage').disabled = currentPage <= 1;
+    document.getElementById('nextPage').disabled = end >= filtered.length;
+    const loadMoreBtn = document.getElementById('loadMoreBtn');
+    if (loadMoreBtn) {
+      loadMoreBtn.style.display = end < filtered.length ? 'inline-block' : 'none';
+    }
+
+    const tbody = document.getElementById('xrayBody');
+    if (!pageItems.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:18px">Không có bình luận nào khớp bộ lọc hiện tại.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = pageItems.map(item => {
+      const flags = [];
+      if (item.needs_audit) {
+        flags.push('<span class="badge badge-amber" title="Hệ thống chưa thật sự tự tin hoặc có tín hiệu cần kiểm tra lại">Cần rà soát</span>');
+      }
+      if (item.has_sarcasm_signal || item.gemma_is_sarcasm) {
+        flags.push('<span class="badge badge-red">Mỉa mai</span>');
+      }
+      if (item.has_disagreement) {
+        flags.push('<span class="badge badge-gray" title="Các nhánh Deep Learning, Classical ML và Hệ thống chính có nhãn khác nhau">Nhánh bất đồng</span>');
+      }
+      if (item.is_on_topic) {
+        flags.push('<span class="badge badge-green">Bám video</span>');
+      }
+      if (item.gemma_audited && item.gemma_polarity && item.gemma_polarity !== item.polarity_label) {
+        flags.push(`<span class="badge badge-blue" title="${esc(aiLabel)} dự đoán ${esc(item.gemma_polarity)} khác Hệ thống chính">AI: ${esc(item.gemma_polarity)}</span>`);
+      }
+      const replyBadge = item.is_reply ? '<span class="reply-badge">↳ Trả lời</span>' : '';
+      const rowCls = item.is_reply ? 'xray-row xray-reply' : 'xray-row';
+      const rowHtml = `
+        <tr class="${rowCls}" data-stt="${item.stt}">
+          <td>${item.stt}</td>
+          <td class="txt-cell">${replyBadge}<strong>@${esc(item.username || 'user')}</strong>: ${esc(item.original_text)}</td>
+          <td>
+            <span class="lbl-${esc(item.polarity_label)}">${esc(item.polarity_vi)}</span>
+            <small>(${item.polarity_confidence}%)</small>
+            <div style="margin-top:3px">${polarityBarHtml(item.polarity_score)}</div>
+          </td>
+          <td><span class="dot" style="background:${esc(item.emotion_color)}"></span> ${esc(item.emotion_vi)} <small>(${item.emotion_confidence}%)</small></td>
+          <td>${item.likes.toLocaleString('en-US')}</td>
+          <td>${esc(item.language)}</td>
+          <td>${flags.join(' ') || '—'}</td>
+        </tr>
+      `;
+      return openStt === item.stt ? rowHtml + renderDrawer(item) : rowHtml;
+    }).join('');
+  }
+
+  function csvCell(val) {
+    const s = String(val == null ? '' : val);
+    if (/[",\r\n]/.test(s)) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  }
+
+  function exportFilteredCsv() {
+    const rows = getFilteredAndSorted();
+    const header = [
+      'STT', 'Username', 'La_Tra_Loi', 'Binh_Luan', 'Ngon_Ngu', 'Likes',
+      'Sac_Thai', 'Do_Tin_Cay_Pct', 'Diem_Cuc_Tinh', 'Cam_Xuc', 'Do_Tin_Cay_Cam_Xuc_Pct',
+      'Bam_Sat_Video', 'Muc_Do_Bam_Sat_Video', 'Can_Ra_Soat', 'Nghi_Mia_Mai',
+      'Nhanh_Bat_Dong', 'AI_Sac_Thai', 'AI_Cam_Xuc', 'AI_Ly_Do'
+    ];
+    const lines = [header.map(csvCell).join(',')];
+    for (const r of rows) {
+      lines.push([
+        r.stt,
+        r.username,
+        r.is_reply ? 'Co' : 'Khong',
+        r.original_text,
+        r.language,
+        r.likes,
+        r.polarity_label,
+        r.polarity_confidence,
+        r.polarity_score,
+        r.emotion_vi,
+        r.emotion_confidence,
+        r.is_on_topic ? 'Co' : 'Khong',
+        r.context_alignment,
+        r.needs_audit ? 'Co' : 'Khong',
+        (r.has_sarcasm_signal || r.gemma_is_sarcasm) ? 'Co' : 'Khong',
+        r.has_disagreement ? 'Co' : 'Khong',
+        r.gemma_audited ? r.gemma_polarity : '',
+        r.gemma_audited ? r.gemma_emotion_vi : '',
+        r.gemma_audited ? r.gemma_reason : ''
+      ].map(csvCell).join(','));
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `comments_filtered_${cfg.runName || 'report'}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  document.getElementById('xrayBody').addEventListener('click', function (e) {
+    const tr = e.target.closest('tr.xray-row');
+    if (!tr) return;
+    const stt = Number(tr.dataset.stt);
+    openStt = openStt === stt ? null : stt;
+    render();
+  });
+
+  document.getElementById('xraySearch').addEventListener('input', function (e) {
+    const val = e.target.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      currentQuery = val;
+      currentPage = 1;
+      extraVisible = 0;
+      render();
+    }, 180);
+  });
+
+  document.getElementById('xraySort').addEventListener('change', function (e) {
+    currentSort = e.target.value || 'likes_desc';
+    currentPage = 1;
+    extraVisible = 0;
+    render();
+  });
+
+  document.getElementById('xrayFilters').addEventListener('click', function (e) {
+    const btn = e.target.closest('button.f-btn');
+    if (!btn) return;
+    document.querySelectorAll('#xrayFilters .f-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentFilter = btn.dataset.filter;
+    currentPage = 1;
+    extraVisible = 0;
+    render();
+  });
+
+  document.getElementById('exportCsvBtn').addEventListener('click', exportFilteredCsv);
+
+  document.getElementById('pageSizeSelect').addEventListener('change', function (e) {
+    pageSize = Number(e.target.value) || 25;
+    extraVisible = 0;
+    currentPage = 1;
+    render();
+  });
+
+  document.getElementById('prevPage').addEventListener('click', function () {
+    if (currentPage > 1) {
+      currentPage--;
+      extraVisible = 0;
+      render();
+    }
+  });
+
+  document.getElementById('nextPage').addEventListener('click', function () {
+    currentPage++;
+    extraVisible = 0;
+    render();
+  });
+
+  document.getElementById('loadMoreBtn').addEventListener('click', function () {
+    extraVisible += 25;
+    render();
+  });
+
+  render();
+})();
+"""
+
+
 def generate_html_report(
     report: dict[str, Any],
     preprocessed: Sequence[Any],
@@ -279,7 +1257,7 @@ def generate_html_report(
     audits: Sequence[Any],
     save_path: str | Path,
 ) -> Path:
-    """Tạo báo cáo HTML tương tác tự chứa (offline) hiển thị luồng pipeline, 5 họ mô hình và Comment X-Ray."""
+    """Tạo báo cáo HTML tương tác tự chứa (offline) theo định hướng Insights First, kiến trúc 3 tầng và Comment X-Ray."""
     out_file = Path(save_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -295,7 +1273,7 @@ def generate_html_report(
     ai_label = str(
         ai_audit_status.get("display_name")
         or ai_config.get("audit_display_name")
-        or "Gemma 4 E2B"
+        or "AI Đối chiếu"
     ).strip()
     keywords = report.get("keywords_tfidf") or {}
 
@@ -306,25 +1284,442 @@ def generate_html_report(
     lang_counts = summary.get("language_counts") or {}
     formula_map = summary.get("ensemble_formula") or {}
     engine_mode = str(summary.get("engine_mode") or "hybrid")
-    engine_label = "Classical ML thuần (0% DL)" if engine_mode == "classical" else "Hybrid (Classical ML + Deep Learning)"
-    model_scope_label = "Đầy đủ 10+1 mô hình" if summary.get("full_models") else "Tinh gọn 5 đại diện + Ensemble"
+    engine_label = (
+        "Classical ML thuần"
+        if engine_mode == "classical"
+        else "Hybrid (Deep Learning + Classical ML)"
+    )
+    model_scope_label = (
+        "Đầy đủ 10+1 mô hình ML"
+        if summary.get("full_models")
+        else "Tinh gọn 5 đại diện ML + Ensemble"
+    )
+
+    total_raw = int(noise.get("total_raw_comments", len(preprocessed)) or 0)
+    total_valid = int(noise.get("valid_comments", len(analyzed)) or 0)
+    filtered_noise = int(noise.get("filtered_noise_count", max(0, total_raw - total_valid)) or 0)
+    noise_pct = round(filtered_noise * 100.0 / total_raw, 1) if total_raw > 0 else 0.0
 
     top_emo_key = max(emo_counts, key=emo_counts.get) if emo_counts else "Other"
     top_emo_vi = EMOTION_VI_MAP.get(top_emo_key, top_emo_key)
-    top_emo_pct = emo_pcts.get(top_emo_key, 0.0)
+    top_emo_pct = float(emo_pcts.get(top_emo_key, 0.0) or 0.0)
+    top_emo_color = _resolve_emotion_color(top_emo_key)
+    avg_conf_pct = round(float(summary.get("avg_confidence", 0.0) or 0.0) * 100.0, 1)
 
     total_time = report.get("total_duration_sec")
     if total_time is None:
         total_time = round(sum(float(s.get("duration_sec") or 0.0) for s in stages), 3)
 
-    # Render Pipeline Stages HTML
-    stage_cards_html: list[str] = []
+    on_topic = summary.get("on_topic_summary")
+    if isinstance(on_topic, dict):
+        on_cnt = int(on_topic.get("on_topic_count", 0) or 0)
+        off_cnt = int(on_topic.get("off_topic_count", max(0, total_valid - on_cnt)) or 0)
+        on_pct = float(on_topic.get("on_topic_pct", 0.0) or 0.0)
+        avg_rel = float(on_topic.get("avg_context_relevance", 0.0) or 0.0)
+        on_topic_kpi_val = f"{on_pct}%"
+        on_topic_kpi_sub = f"{on_cnt}/{max(1, total_valid)} bám chủ đề • Liên quan TB: {avg_rel:.3f}"
+    else:
+        on_cnt = 0
+        off_cnt = total_valid
+        on_pct = 0.0
+        on_topic_kpi_val = "Không có ngữ cảnh"
+        on_topic_kpi_sub = "Lượt chạy không bật phân tích nội dung video"
+
+    pol_rows_all = list(comp.get("polarity_models") or [])
+    pol_rows = [r for r in pol_rows_all if not _is_reference_row(r)]
+    ref_row = next((r for r in pol_rows_all if _is_reference_row(r)), None)
+    sys_row = next((r for r in pol_rows if str(r.get("model_key", "")) == "system_main"), None)
+
+    has_ai_audit = bool(
+        (verdict and int(verdict.get("audited_count", 0) or 0) > 0)
+        or any(bool(getattr(g, "gemma_audited", False)) for g in (audits or []))
+    )
+    sys_agreement = _row_ai_agreement(sys_row) if sys_row else None
+
+    ai_kpi_html = ""
+    if has_ai_audit:
+        aud_cnt = int(verdict.get("audited_count") or (ref_row or {}).get("total_comments") or 0)
+        sarc_rate = float(verdict.get("sarcasm_rate_pct", 0.0) or 0.0)
+        acc_verdict = str(verdict.get("accuracy_verdict") or "Đã đối chiếu")
+        ag_display = f"{sys_agreement:.1f}%" if sys_agreement is not None else "—"
+        ai_kpi_html = f"""
+        <div class="kpi">
+          <div class="k-lbl">Điểm đồng thuận AI</div>
+          <div class="k-val">{_esc(ag_display)}</div>
+          <div class="k-sub">{_esc(acc_verdict)} • {aud_cnt} câu • Mỉa mai {sarc_rate}%</div>
+        </div>
+        """
+
+    # Runtime profile compact badge
+    rt = summary.get("runtime_profile") or {}
+    rt_badge_html = ""
+    if isinstance(rt, dict) and rt:
+        accel = str(rt.get("accelerator", "cpu")).upper()
+        gpu_name = str(rt.get("gpu_name") or "").strip()
+        accel_str = f"{accel} ({gpu_name})" if gpu_name and accel != "CPU" else accel
+        dl_dev = str(rt.get("dl_device", "cpu"))
+        fp16_str = "Bật" if rt.get("dl_use_fp16") else "Tắt"
+        rt_badge_html = (
+            f'<span class="rt-badge">Phần cứng: <strong>{_esc(accel_str)}</strong> '
+            f'• dl_device: <strong>{_esc(dl_dev)}</strong> '
+            f'• fp16: <strong>{_esc(fp16_str)}</strong></span>'
+        )
+
+    # Section 1 SVG Charts
+    pol_svg_items = [
+        {
+            "label": "Tích cực (POS)",
+            "value": float(pol_counts.get("POS", 0) or 0),
+            "max_value": max(1, total_valid),
+            "color": "#22c55e",
+            "value_text": f"{int(pol_counts.get('POS', 0) or 0)} ({pol_pcts.get('POS', 0)}%)",
+        },
+        {
+            "label": "Trung tính (NEU)",
+            "value": float(pol_counts.get("NEU", 0) or 0),
+            "max_value": max(1, total_valid),
+            "color": "#94a3b8",
+            "value_text": f"{int(pol_counts.get('NEU', 0) or 0)} ({pol_pcts.get('NEU', 0)}%)",
+        },
+        {
+            "label": "Tiêu cực (NEG)",
+            "value": float(pol_counts.get("NEG", 0) or 0),
+            "max_value": max(1, total_valid),
+            "color": "#ef4444",
+            "value_text": f"{int(pol_counts.get('NEG', 0) or 0)} ({pol_pcts.get('NEG', 0)}%)",
+        },
+    ]
+    pol_svg_html = _svg_horizontal_bars(pol_svg_items, label_width=138, value_width=105)
+
+    emo_sorted = sorted(
+        ((e_key, int(emo_counts.get(e_key, 0) or 0)) for e_key in EMOTION_LABELS),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    emo_svg_items = [
+        {
+            "label": EMOTION_VI_MAP.get(e_key, e_key),
+            "value": float(e_cnt),
+            "max_value": max(1, total_valid),
+            "color": EMOTION_COLOR_MAP.get(e_key, "#94a3b8"),
+            "value_text": f"{e_cnt} ({float(emo_pcts.get(e_key, e_cnt * 100.0 / max(1, total_valid))):.1f}%)",
+        }
+        for e_key, e_cnt in emo_sorted
+    ]
+    emo_svg_html = _svg_horizontal_bars(emo_svg_items, bar_height=18, row_gap=9, label_width=155, value_width=105)
+
+    if isinstance(on_topic, dict):
+        off_pct = round(max(0.0, 100.0 - on_pct), 2)
+        topic_svg_items = [
+            {
+                "label": "Bám sát video (On-topic)",
+                "value": float(on_cnt),
+                "max_value": max(1, total_valid),
+                "color": "#10b981",
+                "value_text": f"{on_cnt} ({on_pct}%)",
+            },
+            {
+                "label": "Ngoài lề / Ít liên quan",
+                "value": float(off_cnt),
+                "max_value": max(1, total_valid),
+                "color": "#94a3b8",
+                "value_text": f"{off_cnt} ({off_pct}%)",
+            },
+        ]
+        topic_svg_html = _svg_horizontal_bars(topic_svg_items, label_width=165, value_width=105)
+        align_pills = "".join(
+            f'<span class="pill">{_esc(k)}: <strong>{int(v)}</strong></span>'
+            for k, v in (on_topic.get("alignment_counts") or {}).items()
+        )
+        topic_extra_html = f'<div style="margin-top:10px">{align_pills}</div>' if align_pills else ""
+    else:
+        topic_svg_html = "<p class='muted'>Chưa có dữ liệu ngữ cảnh video để đánh giá mức độ bám sát.</p>"
+        topic_extra_html = ""
+
+    conf_dist = summary.get("confidence_distribution")
+    if not conf_dist and analyzed:
+        conf_dist = _fallback_confidence_distribution(analyzed)
+    conf_svg_html = _svg_confidence_stacked_bars(conf_dist)
+    branch_agr_pct = (conf_dist or {}).get("branch_agreement_pct")
+    branch_agr_badge = (
+        f'<span class="badge badge-blue" title="Tỷ lệ bình luận mà nhánh chính (DL/ML) trùng nhãn với Hệ thống cuối">'
+        f'Đồng thuận nhánh: {float(branch_agr_pct):.1f}%</span>'
+        if branch_agr_pct is not None
+        else ""
+    )
+
+    # Media Context Card
+    entities = ", ".join(str(x) for x in (media.get("doi_tuong_chinh") or [])) or "—"
+    if media:
+        note_txt = str(media.get("luu_y_danh_gia_comment") or "").strip()
+        note_html = (
+            f'<div class="media-note"><strong>Lưu ý diễn giải bình luận:</strong> {_esc(note_txt)}</div>'
+            if note_txt
+            else ""
+        )
+        media_block_html = f"""
+        <div class="media-summary-box">
+          <strong>Tóm tắt nội dung:</strong> {_esc(media.get('tom_tat_ngan', '—'))}
+        </div>
+        <div class="media-kv">
+          <div><span class="lbl">Chủ đề chính:</span> <strong>{_esc(media.get('chu_de_chinh', '—'))}</strong></div>
+          <div><span class="lbl">Quan điểm nội dung:</span> {_esc(media.get('quan_diem_noi_dung', '—'))}</div>
+          <div><span class="lbl">Mục đích:</span> {_esc(media.get('muc_dich_chinh', '—'))} &nbsp;•&nbsp;
+               <span class="lbl">Sắc thái bài:</span> {_esc(media.get('sac_thai_noi_dung', '—'))}</div>
+          <div><span class="lbl">Thực thể chính:</span> {_esc(entities)}</div>
+        </div>
+        {note_html}
+        """
+    else:
+        media_block_html = "<p class='muted'>Lượt chạy này không có dữ liệu ngữ cảnh video/ảnh (media_analysis=None).</p>"
+
+    # Complete AI Verdict Card
+    if verdict and int(verdict.get("audited_count", 0) or 0) > 0:
+        best_model_raw = str(verdict.get("best_model") or "").strip()
+        show_best = not _is_reference_best_model(best_model_raw, pol_rows_all, ai_label)
+        best_badge = (
+            f'<span class="pill pill-pos">Mô hình tốt nhất: <strong>{_esc(best_model_raw)}</strong></span>'
+            if show_best
+            else ""
+        )
+        strengths = [str(s) for s in (verdict.get("strengths") or []) if str(s).strip()]
+        weaknesses = [str(w) for w in (verdict.get("weaknesses") or []) if str(w).strip()]
+        strengths_html = (
+            "".join(f"<li>{_esc(s)}</li>" for s in strengths)
+            if strengths
+            else "<li class='muted'>Không có ghi nhận riêng.</li>"
+        )
+        weaknesses_html = (
+            "".join(f"<li>{_esc(w)}</li>" for w in weaknesses)
+            if weaknesses
+            else "<li class='muted'>Không có ghi nhận riêng.</li>"
+        )
+        summary_text = str(verdict.get("summary_vi") or verdict.get("summary") or "").strip()
+        verdict_card_html = f"""
+        <div class="verdict-box">
+          <div class="verdict-meta">
+            <span class="badge badge-blue">{_esc(ai_label)}</span>
+            <span class="badge badge-amber">{_esc(verdict.get('accuracy_verdict', 'Đã đối chiếu'))}</span>
+            <span class="pill">Đối chiếu: <strong>{int(verdict.get('audited_count', 0))}</strong> bình luận</span>
+            <span class="pill">Mỉa mai: <strong>{verdict.get('sarcasm_rate_pct', 0)}%</strong> ({int(verdict.get('sarcasm_detected_count', 0))}/{int(verdict.get('audited_count', 0))})</span>
+            {best_badge}
+          </div>
+          {f'<div class="media-summary-box" style="margin:0;border-left-color:#d97706">{_esc(summary_text)}</div>' if summary_text else ''}
+          <div class="verdict-lists">
+            <div>
+              <strong class="c-pos">Điểm mạnh của hệ thống</strong>
+              <ul>{strengths_html}</ul>
+            </div>
+            <div>
+              <strong class="c-neg">Điểm cần lưu ý / Hạn chế</strong>
+              <ul>{weaknesses_html}</ul>
+            </div>
+          </div>
+        </div>
+        """
+    else:
+        status_msg = str(ai_audit_status.get("message") or "Chưa bật bước đối chiếu AI độc lập (GĐ 4).")
+        verdict_card_html = f"<p class='muted'>{_esc(status_msg)}</p>"
+
+    # Section 2: Top Examples & Keywords
+    top_examples = summary.get("top_examples") or {}
+    top_examples_html = _render_top_examples_html(top_examples)
+
+    kw_pos = "".join(
+        f'<span class="pill pill-pos">{_esc(k["keyword"])} <small>({float(k.get("tfidf_score", 0)):.2f})</small></span>'
+        for k in (keywords.get("positive") or [])[:10]
+    )
+    kw_neg = "".join(
+        f'<span class="pill pill-neg">{_esc(k["keyword"])} <small>({float(k.get("tfidf_score", 0)):.2f})</small></span>'
+        for k in (keywords.get("negative") or [])[:10]
+    )
+    kw_overall = "".join(
+        f'<span class="pill">{_esc(k["keyword"])} <small>({float(k.get("tfidf_score", 0)):.3f})</small></span>'
+        for k in (keywords.get("overall") or [])[:12]
+    )
+
+    # Section 4: Branch Summary Cards + Unified Table + Collapsible Internals
+    branch_cards = _build_branch_summary_cards(report, analyzed)
+    branch_cards_html: list[str] = []
+    for bc in branch_cards:
+        ag_pill = (
+            f'<span class="pill">Khớp AI: <strong>{bc["agreement"]:.1f}%</strong></span>'
+            if bc["agreement"] is not None
+            else ""
+        )
+        branch_cards_html.append(
+            f"""
+            <div class="model-card" style="border-top:4px solid {_esc(bc['color'])}">
+              <div class="model-card-head">
+                <div>
+                  <div class="model-fam">{_esc(bc['tier_label'])}</div>
+                  <div class="model-name">{_esc(bc['title'])}</div>
+                </div>
+                <span class="badge {_esc(bc['badge_cls'])}">{bc['n_samples']} mẫu</span>
+              </div>
+              <p class="model-desc">{_esc(bc['desc'])}</p>
+              <div class="dist-bar" title="POS {bc['pos_pct']}% | NEU {bc['neu_pct']}% | NEG {bc['neg_pct']}%">
+                <span class="seg-pos" style="width:{bc['pos_pct']}%"></span>
+                <span class="seg-neu" style="width:{bc['neu_pct']}%"></span>
+                <span class="seg-neg" style="width:{bc['neg_pct']}%"></span>
+              </div>
+              <div class="dist-legend">
+                <span class="c-pos">POS {bc['pos_pct']}%</span>
+                <span class="c-neu">NEU {bc['neu_pct']}%</span>
+                <span class="c-neg">NEG {bc['neg_pct']}%</span>
+              </div>
+              <div class="model-meta">
+                <span class="pill">Thời gian: <strong>{_esc(bc['time_str'])}</strong></span>
+                {ag_pill}
+              </div>
+            </div>
+            """
+        )
+
+    has_ai_col = any(_row_ai_agreement(r) is not None for r in pol_rows)
+    ref_badge_html = ""
+    if ref_row is not None:
+        ref_badge_html = (
+            f'<div class="ref-badge">'
+            f'<strong>Mốc đối chiếu AI ({_esc(ai_label)}):</strong> '
+            f'Đã thẩm định <strong>{int(ref_row.get("total_comments", 0))}</strong> bình luận '
+            f'• POS {ref_row.get("pos_pct", 0)}% | NEU {ref_row.get("neu_pct", 0)}% | NEG {ref_row.get("neg_pct", 0)}% '
+            f'• Thời gian: <strong>{_esc(_fmt_time(ref_row.get("inference_time_sec")))}</strong>'
+            f'</div>'
+        )
+
+    comp_rows_html: list[str] = []
+    for r in pol_rows:
+        tier = str(r.get("tier", "base"))
+        row_cls = "row-system" if tier == "system" else ("row-ensemble" if tier == "ensemble" else "")
+        ai_cells = ""
+        if has_ai_col:
+            ag_v = _row_ai_agreement(r)
+            mf1_v = _row_ai_macro_f1(r)
+            kap_v = _row_ai_kappa(r)
+            ag_txt = f"{ag_v:.2f}%" if ag_v is not None else "—"
+            mf1_txt = f"{mf1_v:.4f}" if mf1_v is not None else "—"
+            kap_txt = f"{kap_v:.4f}" if kap_v is not None else "—"
+            ai_cells = f"<td><strong>{ag_txt}</strong></td><td>{mf1_txt}</td><td>{kap_txt}</td>"
+        comp_rows_html.append(
+            f"""
+            <tr class="{row_cls}">
+              <td><strong>{_esc(r.get('model'))}</strong></td>
+              <td>{_esc(_tier_display_label(r))}</td>
+              <td>{int(r.get('total_comments', 0))}</td>
+              <td class="c-pos">{r.get('pos_pct', 0)}% ({int(r.get('pos_count', 0))})</td>
+              <td class="c-neu">{r.get('neu_pct', 0)}% ({int(r.get('neu_count', 0))})</td>
+              <td class="c-neg">{r.get('neg_pct', 0)}% ({int(r.get('neg_count', 0))})</td>
+              {ai_cells}
+              <td>{_esc(_fmt_time(r.get('inference_time_sec')))}</td>
+            </tr>
+            """
+        )
+
+    # Sub-model cards & top features (collapsible)
+    sub_cards = _build_submodel_cards_data(report)
+    sub_cards_html: list[str] = []
+    for sc in sub_cards:
+        bench_pill = (
+            f'<span class="pill">Test {sc["dom_lang"]} Macro-F1: <strong>{sc["bench_macro_f1"]}%</strong></span>'
+            if sc["bench_macro_f1"] is not None
+            else ""
+        )
+        ag_pill = (
+            f'<span class="pill">Khớp AI: <strong>{sc["agreement_ai"]:.1f}%</strong></span>'
+            if sc["agreement_ai"] is not None
+            else ""
+        )
+        sub_cards_html.append(
+            f"""
+            <div class="model-card" style="border-top:4px solid {_esc(sc['color'])}">
+              <div class="model-card-head">
+                <div>
+                  <div class="model-fam">{_esc(sc['family_vi'])}</div>
+                  <div class="model-name">{_esc(sc['model'])}</div>
+                </div>
+              </div>
+              <p class="model-desc">{_esc(sc['desc_vi'])}</p>
+              <div class="dist-bar">
+                <span class="seg-pos" style="width:{sc['pos_pct']}%"></span>
+                <span class="seg-neu" style="width:{sc['neu_pct']}%"></span>
+                <span class="seg-neg" style="width:{sc['neg_pct']}%"></span>
+              </div>
+              <div class="dist-legend">
+                <span class="c-pos">POS {sc['pos_pct']}%</span>
+                <span class="c-neu">NEU {sc['neu_pct']}%</span>
+                <span class="c-neg">NEG {sc['neg_pct']}%</span>
+              </div>
+              <div class="model-meta">
+                <span class="pill">Chạy: <strong>{_esc(sc['time_str'])}</strong></span>
+                {bench_pill}
+                {ag_pill}
+              </div>
+            </div>
+            """
+        )
+
+    benchmark = summary.get("classical_ml_benchmark") or {}
+    dom_lang = "vi" if int(lang_counts.get("vi", 0) or 0) >= int(lang_counts.get("en", 0) or 0) else "en"
+    if dom_lang not in benchmark and benchmark:
+        dom_lang = next(iter(benchmark.keys()))
+    top_pol_feats = ((benchmark.get(dom_lang) or {}).get("top_features") or {}).get("polarity") or {}
+    pos_feats = list(top_pol_feats.get("POS") or [])[:7]
+    neg_feats = list(top_pol_feats.get("NEG") or [])[:7]
+    max_fw = max([float(x.get("weight", 0.0)) for x in pos_feats + neg_feats] or [1.0]) or 1.0
+
+    def _feat_bars(items: Sequence[dict[str, Any]], bar_cls: str) -> str:
+        if not items:
+            return "<p class='muted'>Không có dữ liệu.</p>"
+        rows: list[str] = []
+        for it in items:
+            w = float(it.get("weight", 0.0))
+            pct = min(100.0, w * 100.0 / max_fw)
+            rows.append(
+                f'<div class="feat-row">'
+                f'<span class="feat-name">{_esc(_clean_feature_label(str(it.get("feature", ""))))}</span>'
+                f'<div class="feat-track"><div class="feat-fill {bar_cls}" style="width:{pct:.1f}%"></div></div>'
+                f'<span class="feat-val">{w:.2f}</span>'
+                f'</div>'
+            )
+        return "".join(rows)
+
+    # Agreement Matrix HTML
+    agr = _compute_agreement_matrix(analyzed, pol_rows)
+    agr_html = "<p class='muted'>Chưa đủ số mô hình để tính ma trận đồng thuận.</p>"
+    if agr["labels"]:
+        th_cells = "".join(f"<th>{_esc(lbl)}</th>" for lbl in agr["labels"])
+        body_rows: list[str] = []
+        for lbl_r, row_vals in zip(agr["labels"], agr["matrix"]):
+            tds: list[str] = [f"<th>{_esc(lbl_r)}</th>"]
+            for val in row_vals:
+                if val is None:
+                    tds.append("<td class='hm-na'>—</td>")
+                else:
+                    alpha = max(0.08, min(0.75, (float(val) - 35.0) / 85.0))
+                    tds.append(
+                        f"<td style='background:rgba(37,99,235,{alpha:.2f});"
+                        f"color:{'#ffffff' if alpha > 0.45 else '#0f172a'}'>{val:.1f}%</td>"
+                    )
+            body_rows.append(f"<tr>{''.join(tds)}</tr>")
+        agr_html = f"""
+        <p class="muted" style="margin-top:0">Tỷ lệ % số bình luận trên video mà hai mô hình dự đoán cùng một nhãn POS / NEU / NEG.</p>
+        <div class="table-wrap">
+          <table class="heatmap-table">
+            <thead><tr><th>Mô hình</th>{th_cells}</tr></thead>
+            <tbody>{''.join(body_rows)}</tbody>
+          </table>
+        </div>
+        """
+
+    # Pipeline stages & noise pills & formula
     status_badge_map = {
         "completed": ("ĐÃ CHẠY", "badge-green"),
         "cached": ("DÙNG CACHE", "badge-blue"),
         "skipped": ("BỎ QUA", "badge-gray"),
         "failed": ("LỖI", "badge-red"),
     }
+    stage_cards_html: list[str] = []
     for idx, st in enumerate(stages):
         st_status = str(st.get("status", "completed")).lower()
         st_text, st_cls = status_badge_map.get(st_status, (st_status.upper(), "badge-gray"))
@@ -349,7 +1744,6 @@ def generate_html_report(
             """
         )
 
-    # Noise breakdown pills
     reason_vi = {
         "FILTERED_EMPTY": "Rỗng",
         "FILTERED_UNSUPPORTED_LANG": "Ngoại ngữ",
@@ -363,203 +1757,36 @@ def generate_html_report(
         f'<span class="pill">{_esc(reason_vi.get(k, k))}: <strong>{int(v)}</strong></span>'
         for k, v in (noise.get("filter_reasons") or {}).items()
     )
-
-    # Formula HTML
     formula_rows = "".join(
         f'<div class="formula-row"><span class="badge badge-blue">{_esc(k.upper())}</span> <code>{_esc(v)}</code></div>'
         for k, v in formula_map.items()
     )
 
-    # Family Cards HTML
-    family_cards = _build_family_cards_data(report)
-    family_cards_html: list[str] = []
-    for c in family_cards:
-        bench_pill = (
-            f'<span class="pill">Test {c["dom_lang"]} Macro-F1: <strong>{c["bench_macro_f1"]}%</strong></span>'
-            if c["bench_macro_f1"] is not None
-            else ""
-        )
-        gemma_pill = (
-            f'<span class="pill">Khớp AI: <strong>{c["agreement_gemma"]}%</strong></span>'
-            if c["agreement_gemma"] is not None
-            else ""
-        )
-        tier_tag = (
-            '<span class="badge badge-green">Hệ thống chính</span>'
-            if c["tier"] == "system"
-            else ('<span class="badge badge-blue">Meta-Ensemble</span>' if c["tier"] == "ensemble" else "")
-        )
-        family_cards_html.append(
-            f"""
-            <div class="model-card" style="border-top: 4px solid {_esc(c['color'])}">
-              <div class="model-card-head">
-                <div>
-                  <div class="model-fam">{_esc(c['family_vi'])}</div>
-                  <div class="model-name">{_esc(c['model'])}</div>
-                </div>
-                {tier_tag}
-              </div>
-              <p class="model-desc">{_esc(c['desc_vi'])}</p>
-              <div class="dist-bar" title="POS {c['pos_pct']}% | NEU {c['neu_pct']}% | NEG {c['neg_pct']}%">
-                <span class="seg-pos" style="width:{c['pos_pct']}%"></span>
-                <span class="seg-neu" style="width:{c['neu_pct']}%"></span>
-                <span class="seg-neg" style="width:{c['neg_pct']}%"></span>
-              </div>
-              <div class="dist-legend">
-                <span class="c-pos">POS {c['pos_pct']}%</span>
-                <span class="c-neu">NEU {c['neu_pct']}%</span>
-                <span class="c-neg">NEG {c['neg_pct']}%</span>
-              </div>
-              <div class="model-meta">
-                <span class="pill">Chạy: <strong>{_esc(c['time_str'])}</strong></span>
-                {bench_pill}
-                {gemma_pill}
-              </div>
-            </div>
-            """
-        )
-
-    # Comparison table rows
-    pol_rows = comp.get("polarity_models") or []
-    has_gemma_col = any(r.get("agreement_vs_gemma_pct") is not None for r in pol_rows)
-    comp_rows_html: list[str] = []
-    for r in pol_rows:
-        tier = str(r.get("tier", "base"))
-        row_cls = "row-system" if tier == "system" else ("row-ensemble" if tier == "ensemble" else "")
-        gemma_cells = ""
-        if has_gemma_col:
-            ag = f"{r['agreement_vs_gemma_pct']}%" if r.get("agreement_vs_gemma_pct") is not None else "—"
-            mf1 = f"{r['macro_f1_vs_gemma']:.4f}" if r.get("macro_f1_vs_gemma") is not None else "—"
-            kap = f"{r['cohen_kappa_vs_gemma']:.4f}" if r.get("cohen_kappa_vs_gemma") is not None else "—"
-            gemma_cells = f"<td>{ag}</td><td>{mf1}</td><td>{kap}</td>"
-        comp_rows_html.append(
-            f"""
-            <tr class="{row_cls}">
-              <td><strong>{_esc(r.get('model'))}</strong></td>
-              <td>{_esc(r.get('family'))}</td>
-              <td>{int(r.get('total_comments', 0))}</td>
-              <td class="c-pos">{r.get('pos_pct', 0)}% ({int(r.get('pos_count', 0))})</td>
-              <td class="c-neu">{r.get('neu_pct', 0)}% ({int(r.get('neu_count', 0))})</td>
-              <td class="c-neg">{r.get('neg_pct', 0)}% ({int(r.get('neg_count', 0))})</td>
-              {gemma_cells}
-              <td>{_esc(_fmt_time(r.get('inference_time_sec')))}</td>
-            </tr>
-            """
-        )
-
-    # Agreement Matrix HTML
-    agr = _compute_agreement_matrix(analyzed, pol_rows)
-    agr_html = "<p class='muted'>Chưa đủ số mô hình để tính ma trận đồng thuận.</p>"
-    if agr["labels"]:
-        th_cells = "".join(f"<th>{_esc(lbl)}</th>" for lbl in agr["labels"])
-        body_rows: list[str] = []
-        for lbl_r, row_vals in zip(agr["labels"], agr["matrix"]):
-            tds: list[str] = [f"<th>{_esc(lbl_r)}</th>"]
-            for val in row_vals:
-                if val is None:
-                    tds.append("<td class='hm-na'>—</td>")
-                else:
-                    alpha = max(0.08, min(0.75, (float(val) - 35.0) / 85.0))
-                    tds.append(
-                        f"<td style='background:rgba(37,99,235,{alpha:.2f});"
-                        f"color:{'#ffffff' if alpha > 0.45 else '#0f172a'}'>{val:.1f}%</td>"
-                    )
-            body_rows.append(f"<tr>{''.join(tds)}</tr>")
-        agr_html = f"""
-        <div class="table-wrap">
-          <table class="heatmap-table">
-            <thead><tr><th>Mô hình</th>{th_cells}</tr></thead>
-            <tbody>{''.join(body_rows)}</tbody>
-          </table>
-        </div>
-        """
-
-    # Top Features & Keywords HTML
-    benchmark = summary.get("classical_ml_benchmark") or {}
-    dom_lang = "vi" if int(lang_counts.get("vi", 0) or 0) >= int(lang_counts.get("en", 0) or 0) else "en"
-    if dom_lang not in benchmark and benchmark:
-        dom_lang = next(iter(benchmark.keys()))
-    top_pol_feats = ((benchmark.get(dom_lang) or {}).get("top_features") or {}).get("polarity") or {}
-    pos_feats = list(top_pol_feats.get("POS") or [])[:7]
-    neg_feats = list(top_pol_feats.get("NEG") or [])[:7]
-    max_fw = max(
-        [float(x.get("weight", 0.0)) for x in pos_feats + neg_feats] or [1.0]
-    ) or 1.0
-
-    def _feat_bars(items: Sequence[dict[str, Any]], bar_cls: str) -> str:
-        if not items:
-            return "<p class='muted'>Không có dữ liệu.</p>"
-        rows: list[str] = []
-        for it in items:
-            w = float(it.get("weight", 0.0))
-            pct = min(100.0, w * 100.0 / max_fw)
-            rows.append(
-                f"""
-                <div class="feat-row">
-                  <span class="feat-name">{_esc(_clean_feature_label(str(it.get('feature', ''))))}</span>
-                  <div class="feat-track"><div class="feat-fill {bar_cls}" style="width:{pct:.1f}%"></div></div>
-                  <span class="feat-val">{w:.2f}</span>
-                </div>
-                """
-            )
-        return "".join(rows)
-
-    kw_overall = "".join(
-        f'<span class="pill">{_esc(k["keyword"])} <small>({k["tfidf_score"]:.3f})</small></span>'
-        for k in (keywords.get("overall") or [])[:10]
-    )
-    kw_pos = "".join(
-        f'<span class="pill pill-pos">{_esc(k["keyword"])}</span>'
-        for k in (keywords.get("positive") or [])[:8]
-    )
-    kw_neg = "".join(
-        f'<span class="pill pill-neg">{_esc(k["keyword"])}</span>'
-        for k in (keywords.get("negative") or [])[:8]
+    benchmark_details_html = _render_benchmark_details_html(
+        benchmark, dom_lang, bool(summary.get("full_models")), pos_feats, neg_feats
     )
 
-    # Emotions bar list
-    total_valid = max(1, int(summary.get("total_valid_comments", 0) or len(analyzed) or 1))
-    emo_bars_html: list[str] = []
-    for e_key, e_cnt in sorted(emo_counts.items(), key=lambda kv: kv[1], reverse=True):
-        pct = float(emo_pcts.get(e_key, e_cnt * 100.0 / total_valid))
-        emo_bars_html.append(
-            f"""
-            <div class="feat-row">
-              <span class="feat-name">{_esc(EMOTION_VI_MAP.get(e_key, e_key))}</span>
-              <div class="feat-track"><div class="feat-fill fill-blue" style="width:{min(100.0, pct):.1f}%"></div></div>
-              <span class="feat-val">{int(e_cnt)} ({pct:.1f}%)</span>
-            </div>
-            """
-        )
-
-    # Media Context HTML
-    entities = ", ".join(str(x) for x in (media.get("doi_tuong_chinh") or [])) or "—"
-    media_block_html = (
-        f"""
-        <div class="media-grid">
-          <div><span class="lbl">Chủ đề chính:</span> <strong>{_esc(media.get('chu_de_chinh', '—'))}</strong></div>
-          <div><span class="lbl">Mục đích:</span> {_esc(media.get('muc_dich_chinh', '—'))}</div>
-          <div><span class="lbl">Sắc thái bài:</span> {_esc(media.get('sac_thai_noi_dung', '—'))}</div>
-          <div><span class="lbl">Thực thể chính:</span> {_esc(entities)}</div>
-          <div class="full-span"><span class="lbl">Tóm tắt nội dung:</span> {_esc(media.get('tom_tat_ngan', '—'))}</div>
-        </div>
-        """
-        if media
-        else "<p class='muted'>Lượt chạy này không có dữ liệu ngữ cảnh video/ảnh (media_analysis=None).</p>"
+    xray_items = _build_xray_items(analyzed, audits)
+    xray_json = _safe_json_for_script(xray_items)
+    xray_config_json = _safe_json_for_script(
+        {"aiLabel": ai_label, "hasAiAudit": has_ai_audit, "runName": run_name}
     )
 
-    verdict_html = ""
-    if verdict and verdict.get("audited_count", 0):
-        verdict_html = f"""
-        <div class="callout">
-          <strong>Kết luận {_esc(ai_label)}:</strong> {_esc(verdict.get('accuracy_verdict', ''))} |
-          Tốt nhất: <strong>{_esc(verdict.get('best_model', '—'))}</strong> |
-          Mỉa mai: <strong>{verdict.get('sarcasm_rate_pct', 0)}%</strong> ({verdict.get('sarcasm_detected_count', 0)}/{verdict.get('audited_count', 0)})
-          <div style="margin-top:6px">{_esc(verdict.get('summary_vi', ''))}</div>
-        </div>
-        """
+    ai_diff_pill = (
+        '<button class="f-btn" data-filter="ai_diff" '
+        'title="Các bình luận mà AI đối chiếu chọn nhãn POS/NEU/NEG khác với Hệ thống chính">'
+        'AI khác Hệ thống</button>'
+        if has_ai_audit
+        else ""
+    )
 
-    xray_json = _safe_json_for_script(_build_xray_items(analyzed, audits))
+    ai_th_cols = (
+        '<th>Khớp AI</th>'
+        '<th class="th-tip" title="Macro-F1 (0–1): Trung bình F1 không trọng số giữa 3 lớp POS/NEU/NEG, đánh giá công bằng ngay cả khi dữ liệu mất cân bằng.">Macro-F1</th>'
+        '<th class="th-tip" title="Cohen\'s Kappa (-1 đến 1): Đo mức độ đồng thuận giữa mô hình và AI sau khi loại trừ yếu tố trùng hợp ngẫu nhiên.">Kappa</th>'
+        if has_ai_col
+        else ""
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="vi">
@@ -567,175 +1794,194 @@ def generate_html_report(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Báo cáo Phân tích Cảm xúc — {_esc(run_name)}</title>
-  <style>
-    :root {{
-      --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #64748b;
-      --border: #e2e8f0; --blue: #2563eb; --green: #16a34a; --red: #dc2626;
-      --gray: #64748b; --amber: #d97706;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-      background: var(--bg); color: var(--ink); line-height: 1.5; }}
-    .topbar {{ position: sticky; top: 0; z-index: 20; background: #0f172a; color: #fff;
-      padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }}
-    .topbar .title {{ font-weight: 700; font-size: 16px; }}
-    .topbar nav a {{ color: #cbd5e1; text-decoration: none; margin-left: 16px; font-size: 13.5px; }}
-    .topbar nav a:hover {{ color: #fff; }}
-    .container {{ max-width: 1280px; margin: 24px auto; padding: 0 20px 48px; }}
-    .section {{ margin-bottom: 28px; }}
-    .section-title {{ font-size: 18px; font-weight: 700; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }}
-    .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }}
-    .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }}
-    .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }}
-    .kpi .k-lbl {{ font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }}
-    .kpi .k-val {{ font-size: 20px; font-weight: 700; margin-top: 4px; }}
-    .kpi .k-sub {{ font-size: 12px; color: var(--muted); margin-top: 2px; }}
-    .media-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 18px; font-size: 14px; }}
-    .media-grid .full-span {{ grid-column: 1 / -1; }}
-    .lbl {{ color: var(--muted); font-weight: 600; }}
-    .muted {{ color: var(--muted); font-size: 13.5px; }}
-    .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }}
-    .badge-green {{ background: #dcfce7; color: #166534; }}
-    .badge-blue {{ background: #dbeafe; color: #1e40af; }}
-    .badge-red {{ background: #fee2e2; color: #991b1b; }}
-    .badge-gray {{ background: #f1f5f9; color: #475569; }}
-    .pill {{ display: inline-block; background: #f1f5f9; border: 1px solid var(--border); border-radius: 999px;
-      padding: 3px 10px; font-size: 12px; margin: 3px 4px 3px 0; }}
-    .pill-pos {{ background: #dcfce7; border-color: #bbf7d0; color: #166534; }}
-    .pill-neg {{ background: #fee2e2; border-color: #fecaca; color: #991b1b; }}
-    .pipeline-flow {{ display: flex; align-items: stretch; gap: 10px; overflow-x: auto; padding-bottom: 6px; }}
-    .stage-card {{ flex: 1 1 210px; min-width: 210px; background: var(--card); border: 1px solid var(--border);
-      border-radius: 10px; padding: 14px; display: flex; flex-direction: column; }}
-    .stage-top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }}
-    .stage-id {{ font-size: 12px; font-weight: 700; color: var(--blue); }}
-    .stage-card h4 {{ margin: 0 0 4px; font-size: 14.5px; }}
-    .stage-time {{ font-size: 12px; color: var(--muted); margin-bottom: 6px; }}
-    .stage-summary {{ font-size: 13px; margin: 0 0 8px; color: #334155; }}
-    .stage-metrics {{ margin: auto 0 0; padding-left: 16px; font-size: 12px; color: #475569; }}
-    .stage-arrow {{ display: flex; align-items: center; font-size: 22px; font-weight: 700; color: #94a3b8; }}
-    .formula-box {{ margin-top: 14px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 12px 14px; }}
-    .formula-row {{ margin-top: 6px; font-size: 13.5px; }}
-    .formula-row code {{ background: #e2e8f0; padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }}
-    .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }}
-    .model-cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; margin-bottom: 16px; }}
-    .model-card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }}
-    .model-card-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }}
-    .model-fam {{ font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; }}
-    .model-name {{ font-size: 14.5px; font-weight: 700; margin-top: 2px; }}
-    .model-desc {{ font-size: 12.5px; color: #475569; margin: 8px 0 10px; min-height: 36px; }}
-    .dist-bar {{ display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: #e2e8f0; }}
-    .seg-pos {{ background: #22c55e; }} .seg-neu {{ background: #94a3b8; }} .seg-neg {{ background: #ef4444; }}
-    .dist-legend {{ display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; margin: 5px 0 8px; }}
-    .c-pos {{ color: var(--green); font-weight: 600; }} .c-neu {{ color: var(--gray); font-weight: 600; }} .c-neg {{ color: var(--red); font-weight: 600; }}
-    .table-wrap {{ overflow-x: auto; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-    th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
-    th {{ background: #f8fafc; font-weight: 700; color: #334155; }}
-    .row-ensemble {{ background: #eff6ff; }}
-    .row-system {{ background: #f0fdf4; font-weight: 600; }}
-    .heatmap-table th, .heatmap-table td {{ text-align: center; font-size: 12px; padding: 6px 8px; }}
-    .heatmap-table tbody th {{ text-align: left; background: #f8fafc; }}
-    .hm-na {{ color: #94a3b8; background: #f8fafc; }}
-    .feat-row {{ display: grid; grid-template-columns: 150px 1fr 78px; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12.5px; }}
-    .feat-name {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-    .feat-track {{ background: #f1f5f9; height: 10px; border-radius: 999px; overflow: hidden; }}
-    .feat-fill {{ height: 100%; border-radius: 999px; }}
-    .fill-pos {{ background: #22c55e; }} .fill-neg {{ background: #ef4444; }} .fill-blue {{ background: #3b82f6; }}
-    .feat-val {{ text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }}
-    .callout {{ margin-top: 12px; padding: 12px 14px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; font-size: 13.5px; }}
-    .xray-controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }}
-    .xray-controls input {{ flex: 1 1 240px; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; }}
-    .filter-pills {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-    .f-btn {{ border: 1px solid #cbd5e1; background: #fff; padding: 5px 11px; border-radius: 999px; cursor: pointer; font-size: 12.5px; }}
-    .f-btn.active {{ background: var(--blue); color: #fff; border-color: var(--blue); }}
-    .xray-row {{ cursor: pointer; transition: background .12s; }}
-    .xray-row:hover {{ background: #f8fafc; }}
-    .xray-row td.txt-cell {{ white-space: normal; min-width: 260px; max-width: 480px; }}
-    .xray-drawer td {{ white-space: normal; background: #f8fafc; padding: 14px 16px; }}
-    .xray-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }}
-    .vote-grid {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }}
-    .vote-chip {{ border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 4px 8px; font-size: 12px; }}
-    .lbl-POS {{ color: #166534; background: #dcfce7; padding: 1px 6px; border-radius: 5px; font-weight: 700; }}
-    .lbl-NEU {{ color: #475569; background: #e2e8f0; padding: 1px 6px; border-radius: 5px; font-weight: 700; }}
-    .lbl-NEG {{ color: #991b1b; background: #fee2e2; padding: 1px 6px; border-radius: 5px; font-weight: 700; }}
-    .pager {{ display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 13px; }}
-    .pager button {{ padding: 5px 12px; border: 1px solid #cbd5e1; background: #fff; border-radius: 6px; cursor: pointer; }}
-    .pager button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
-  </style>
+  <style>{_HTML_CSS}</style>
 </head>
 <body>
   <header class="topbar">
-    <div class="title">Báo cáo Phân tích Cảm xúc TikTok — <code>{_esc(run_name)}</code></div>
+    <div class="title">Báo cáo Phân tích Cảm xúc TikTok <code>{_esc(run_name)}</code></div>
     <nav>
-      <a href="#overview">Tổng quan</a>
-      <a href="#pipeline">Luồng hệ thống</a>
-      <a href="#models">5 Họ Mô hình</a>
-      <a href="#xray">Comment X-Ray</a>
+      <a href="#overview">1. Tổng quan Khán giả</a>
+      <a href="#highlights">2. Tiêu biểu &amp; Từ khóa</a>
+      <a href="#xray">3. Khám phá Bình luận</a>
+      <a href="#models">4. Kiến trúc 3 Tầng &amp; Pipeline</a>
     </nav>
   </header>
 
   <main class="container">
     <section id="overview" class="section">
-      <h2 class="section-title">1. Tổng quan &amp; Ngữ cảnh Video</h2>
+      <h2 class="section-title">1. Tổng quan Khán giả</h2>
       <div class="kpi-grid">
         <div class="kpi">
-          <div class="k-lbl">Bình luận hợp lệ</div>
-          <div class="k-val">{int(noise.get('valid_comments', len(analyzed)))} / {int(noise.get('total_raw_comments', len(preprocessed)))}</div>
-          <div class="k-sub">VI: {int(lang_counts.get('vi', 0))} | EN: {int(lang_counts.get('en', 0))} | Lọc: {int(noise.get('filtered_noise_count', 0))}</div>
+          <div class="k-lbl">Tổng bình luận hợp lệ</div>
+          <div class="k-val">{total_valid:,} <small style="font-size:13px;color:var(--muted);font-weight:500">/ {total_raw:,}</small></div>
+          <div class="k-sub">Lọc nhiễu: {filtered_noise:,} ({noise_pct}%) • VI: {int(lang_counts.get('vi', 0))} | EN: {int(lang_counts.get('en', 0))}</div>
         </div>
         <div class="kpi">
-          <div class="k-lbl">Xu hướng sắc thái</div>
+          <div class="k-lbl">Sắc thái chủ đạo</div>
           <div class="k-val">{_esc(summary.get('overall_tendency', '—'))}</div>
           <div class="k-sub">POS {pol_pcts.get('POS', 0)}% | NEU {pol_pcts.get('NEU', 0)}% | NEG {pol_pcts.get('NEG', 0)}%</div>
         </div>
         <div class="kpi">
-          <div class="k-lbl">Cảm xúc chủ đạo</div>
-          <div class="k-val">{_esc(top_emo_vi)}</div>
-          <div class="k-sub">Chiếm {top_emo_pct}% | Tự tin TB: {round(float(summary.get('avg_confidence', 0.0) or 0.0) * 100.0, 1)}%</div>
+          <div class="k-lbl">Cảm xúc nổi trội</div>
+          <div class="k-val"><span class="dot" style="background:{_esc(top_emo_color)};width:12px;height:12px"></span>{_esc(top_emo_vi)}</div>
+          <div class="k-sub">Chiếm {top_emo_pct}% • Tự tin TB: {avg_conf_pct}%</div>
         </div>
         <div class="kpi">
-          <div class="k-lbl">Cấu hình chạy</div>
-          <div class="k-val" style="font-size:16px">{_esc(engine_label)}</div>
-          <div class="k-sub">{_esc(model_scope_label)} • {_esc(_fmt_time(total_time))}</div>
+          <div class="k-lbl">Tỷ lệ bám sát nội dung video</div>
+          <div class="k-val">{_esc(on_topic_kpi_val)}</div>
+          <div class="k-sub">{_esc(on_topic_kpi_sub)}</div>
+        </div>
+        {ai_kpi_html}
+      </div>
+
+      <div class="rt-strip">
+        <span class="rt-badge">Chế độ: <strong>{_esc(engine_label)}</strong></span>
+        <span class="rt-badge">Phạm vi ML: <strong>{_esc(model_scope_label)}</strong></span>
+        <span class="rt-badge">Tổng thời gian: <strong>{_esc(_fmt_time(total_time))}</strong></span>
+        {rt_badge_html}
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>Phân bố Sắc thái Bình luận</span><span class="muted">{total_valid:,} bình luận</span></div>
+          {pol_svg_html}
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Phân bố 7 Cung bậc Cảm xúc</span><span class="muted">Màu ngữ nghĩa</span></div>
+          {emo_svg_html}
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Tỷ lệ Bám sát Nội dung Video</span><span class="muted">Ngữ cảnh Media</span></div>
+          {topic_svg_html}
+          {topic_extra_html}
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Phân bố Độ tin cậy Dự đoán</span>{branch_agr_badge}</div>
+          <div class="legend-inline">
+            <span class="legend-item"><span class="dot" style="background:#22c55e"></span>POS</span>
+            <span class="legend-item"><span class="dot" style="background:#94a3b8"></span>NEU</span>
+            <span class="legend-item"><span class="dot" style="background:#ef4444"></span>NEG</span>
+          </div>
+          {conf_svg_html}
         </div>
       </div>
 
+      <div class="grid-2" style="margin-top:16px">
+        <div class="card">
+          <div class="card-title"><span>Ngữ cảnh Video / Media</span></div>
+          {media_block_html}
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Nhận định &amp; Kiểm chứng từ AI</span></div>
+          {verdict_card_html}
+        </div>
+      </div>
+    </section>
+
+    <section id="highlights" class="section">
+      <h2 class="section-title">2. Tiêu biểu &amp; Từ khóa</h2>
+      <div class="grid-3">
+        {top_examples_html}
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-title"><span>Từ khóa đặc trưng trong bình luận (TF-IDF)</span></div>
+        <div class="grid-2">
+          <div>
+            <div style="margin-bottom:6px"><strong class="c-pos">Từ khóa nhóm Tích cực (POS)</strong></div>
+            <div>{kw_pos or '<span class="muted">Không có từ khóa POS nổi bật.</span>'}</div>
+          </div>
+          <div>
+            <div style="margin-bottom:6px"><strong class="c-neg">Từ khóa nhóm Tiêu cực (NEG)</strong></div>
+            <div>{kw_neg or '<span class="muted">Không có từ khóa NEG nổi bật.</span>'}</div>
+          </div>
+        </div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+          <div style="margin-bottom:6px"><strong>Từ khóa nổi bật chung toàn video</strong></div>
+          <div>{kw_overall or '<span class="muted">—</span>'}</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="xray" class="section">
+      <h2 class="section-title">3. Khám phá Bình luận (Comment X-Ray)</h2>
       <div class="card">
-        {media_block_html}
-        {verdict_html}
-      </div>
-    </section>
-
-    <section id="pipeline" class="section">
-      <h2 class="section-title">2. Cách Hệ thống Chạy (Live Pipeline Funnel)</h2>
-      <div class="pipeline-flow">
-        {''.join(stage_cards_html)}
-      </div>
-      <div class="card" style="margin-top:12px">
-        <div style="font-size:13.5px">
-          <strong>Chi tiết lọc nhiễu:</strong>
-          {noise_pills if noise_pills else '<span class="muted">Không có bình luận nhiễu.</span>'}
+        <div class="xray-controls">
+          <input id="xraySearch" type="text" placeholder="Tìm nội dung bình luận, @username hoặc từ khóa..." />
+          <select id="xraySort" aria-label="Sắp xếp bình luận">
+            <option value="likes_desc">Sắp xếp: Lượt thích ↓</option>
+            <option value="conf_asc">Sắp xếp: Độ tin cậy ↑</option>
+            <option value="score_desc">Sắp xếp: Điểm tích cực ↓</option>
+            <option value="score_asc">Sắp xếp: Điểm tiêu cực ↓</option>
+          </select>
+          <button id="exportCsvBtn" class="btn-export" type="button">Xuất CSV (theo bộ lọc)</button>
         </div>
-        {f'<div class="formula-box"><strong>Công thức tổ hợp điểm cuối (Stage 3):</strong>{formula_rows}</div>' if formula_rows else ''}
-      </div>
-    </section>
-
-    <section id="models" class="section">
-      <h2 class="section-title">3. Biểu diễn 5 Họ Mô hình &amp; Giải thích</h2>
-      <div class="model-cards">
-        {''.join(family_cards_html)}
-      </div>
-
-      <div class="card section">
-        <h3 style="margin-top:0;font-size:15.5px">Bảng so sánh chi tiết các mô hình trên video hiện tại</h3>
+        <div id="xrayFilters" class="filter-pills">
+          <button class="f-btn active" data-filter="all">Tất cả</button>
+          <button class="f-btn" data-filter="POS">Tích cực</button>
+          <button class="f-btn" data-filter="NEU">Trung tính</button>
+          <button class="f-btn" data-filter="NEG">Tiêu cực</button>
+          <button class="f-btn" data-filter="needs_audit" title="Hệ thống chưa thật sự tự tin hoặc phát hiện dấu hiệu mỉa mai/trái chiều nên đánh dấu cần kiểm tra lại">Cần rà soát</button>
+          <button class="f-btn" data-filter="sarcasm">Nghi mỉa mai</button>
+          <button class="f-btn" data-filter="disagree" title="Nhánh Deep Learning, Classical ML Meta-Ensemble và Hệ thống chính (hoặc ViSoBERT vs PhoBERT) đưa ra nhãn khác nhau">Nhánh bất đồng</button>
+          <button class="f-btn" data-filter="on_topic" title="Bình luận đề cập trực tiếp tới chủ đề hoặc thực thể trong video">Bám sát video</button>
+          {ai_diff_pill}
+        </div>
+        <div class="muted" id="xrayCount" style="margin-bottom:8px"></div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Mô hình</th><th>Nhóm phương pháp</th><th>Số mẫu</th>
-                <th>Tích cực (POS)</th><th>Trung tính (NEU)</th><th>Tiêu cực (NEG)</th>
-                {'<th>Khớp AI</th><th>Macro-F1</th><th>Kappa</th>' if has_gemma_col else ''}
+                <th>#</th>
+                <th>Bình luận</th>
+                <th class="th-tip" title="Nhãn sắc thái, độ tự tin (%) và Điểm cực tính (Polarity Score) nằm trong khoảng [-1.0 .. +1.0]">Sắc thái &amp; Điểm</th>
+                <th>Cảm xúc</th>
+                <th>Likes</th>
+                <th>Ngôn ngữ</th>
+                <th>Cờ</th>
+              </tr>
+            </thead>
+            <tbody id="xrayBody"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <div class="pager-btns">
+            <button id="prevPage" type="button">← Trước</button>
+            <span id="pageInfo"></span>
+            <button id="nextPage" type="button">Sau →</button>
+            <button id="loadMoreBtn" type="button">Xem thêm (+25)</button>
+          </div>
+          <div>
+            <label for="pageSizeSelect" class="muted">Số dòng/trang:</label>
+            <select id="pageSizeSelect">
+              <option value="25" selected>25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="models" class="section">
+      <h2 class="section-title">4. Kiến trúc 3 Tầng &amp; Pipeline</h2>
+      <div class="model-cards">
+        {''.join(branch_cards_html) or '<p class="muted">Chưa có thông tin nhánh mô hình.</p>'}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Bảng so sánh các mô hình trên video hiện tại</span></div>
+        {ref_badge_html}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mô hình</th>
+                <th>Tầng kiến trúc</th>
+                <th>Số mẫu</th>
+                <th>Tích cực (POS)</th>
+                <th>Trung tính (NEU)</th>
+                <th>Tiêu cực (NEG)</th>
+                {ai_th_cols}
                 <th>Thời gian</th>
               </tr>
             </thead>
@@ -744,226 +1990,52 @@ def generate_html_report(
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px">Ma trận đồng thuận giữa các mô hình (%)</h3>
-          <p class="muted" style="margin-top:-4px">Tỷ lệ % số bình luận mà hai mô hình đưa ra cùng một nhãn POS / NEU / NEG.</p>
-          {agr_html}
-        </div>
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px">Phân bố 7 cung bậc cảm xúc</h3>
-          {''.join(emo_bars_html)}
-        </div>
-      </div>
-
-      <div class="grid-2" style="margin-top:16px">
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px">Giải thích mô hình ({_esc(dom_lang.upper())}): Top đặc trưng kéo về POS / NEG</h3>
-          <div style="margin-bottom:10px"><strong class="c-pos">Kéo về Tích cực (POS)</strong></div>
-          {_feat_bars(pos_feats, 'fill-pos')}
-          <div style="margin:12px 0 10px"><strong class="c-neg">Kéo về Tiêu cực (NEG)</strong></div>
-          {_feat_bars(neg_feats, 'fill-neg')}
-        </div>
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px">Từ khóa nổi bật trong bình luận (TF-IDF)</h3>
-          <div style="margin-bottom:8px"><strong>Chung toàn video:</strong><br/>{kw_overall or '<span class="muted">—</span>'}</div>
-          <div style="margin-bottom:8px"><strong class="c-pos">Nhóm Tích cực:</strong><br/>{kw_pos or '<span class="muted">—</span>'}</div>
-          <div><strong class="c-neg">Nhóm Tiêu cực:</strong><br/>{kw_neg or '<span class="muted">—</span>'}</div>
-        </div>
-      </div>
-    </section>
-
-    <section id="xray" class="section">
-      <h2 class="section-title">4. Comment X-Ray Explorer (Bấm từng dòng để soi phiếu bầu mô hình)</h2>
-      <div class="card">
-        <div class="xray-controls">
-          <input id="xraySearch" type="text" placeholder="Tìm nội dung bình luận, @username hoặc từ khóa..." />
-          <div id="xrayFilters" class="filter-pills">
-            <button class="f-btn active" data-filter="all">Tất cả</button>
-            <button class="f-btn" data-filter="POS">Tích cực</button>
-            <button class="f-btn" data-filter="NEU">Trung tính</button>
-            <button class="f-btn" data-filter="NEG">Tiêu cực</button>
-            <button class="f-btn" data-filter="needs_audit">Ca khó (needs_audit)</button>
-            <button class="f-btn" data-filter="sarcasm">Nghi mỉa mai</button>
-            <button class="f-btn" data-filter="disagree">Mô hình bất đồng</button>
-            <button class="f-btn" data-filter="on_topic">Bám sát video</button>
+      <details class="collapse-box">
+        <summary>Chi tiết từng mô hình ML con &amp; Đặc trưng từ ngữ (Offline)</summary>
+        <div class="collapse-body">
+          <div class="model-cards">
+            {''.join(sub_cards_html) or '<p class="muted">Không có mô hình ML con nào khác.</p>'}
+          </div>
+          <div class="grid-2">
+            <div>
+              <div style="margin-bottom:8px"><strong class="c-pos">Đặc trưng kéo về Tích cực (POS)</strong></div>
+              {_feat_bars(pos_feats, 'fill-pos')}
+            </div>
+            <div>
+              <div style="margin-bottom:8px"><strong class="c-neg">Đặc trưng kéo về Tiêu cực (NEG)</strong></div>
+              {_feat_bars(neg_feats, 'fill-neg')}
+            </div>
           </div>
         </div>
-        <div class="muted" id="xrayCount" style="margin-bottom:8px"></div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>#</th><th>Bình luận</th><th>Sắc thái</th><th>Cảm xúc</th>
-                <th>Likes</th><th>Ngôn ngữ</th><th>Cờ</th>
-              </tr>
-            </thead>
-            <tbody id="xrayBody"></tbody>
-          </table>
+      </details>
+
+      <details class="collapse-box">
+        <summary>Ma trận đồng thuận giữa các mô hình (Heatmap)</summary>
+        <div class="collapse-body">{agr_html}</div>
+      </details>
+
+      <details class="collapse-box">
+        <summary>Benchmark tập test chuẩn (Offline Classical ML)</summary>
+        <div class="collapse-body">{benchmark_details_html}</div>
+      </details>
+
+      <details class="collapse-box">
+        <summary>Live Pipeline Funnel &amp; Công thức tổ hợp GĐ 3</summary>
+        <div class="collapse-body">
+          <div class="pipeline-flow">{''.join(stage_cards_html)}</div>
+          <div style="margin-top:12px;font-size:13.5px">
+            <strong>Chi tiết lọc nhiễu:</strong>
+            {noise_pills if noise_pills else '<span class="muted">Không có bình luận nhiễu.</span>'}
+          </div>
+          {f'<div class="formula-box"><strong>Công thức tổ hợp điểm cuối (Giai đoạn 3):</strong>{formula_rows}</div>' if formula_rows else ''}
         </div>
-        <div class="pager">
-          <button id="prevPage">← Trước</button>
-          <span id="pageInfo"></span>
-          <button id="nextPage">Sau →</button>
-        </div>
-      </div>
+      </details>
     </section>
   </main>
 
+  <script id="xray-config" type="application/json">{xray_config_json}</script>
   <script id="xray-data" type="application/json">{xray_json}</script>
-  <script>
-    (function () {{
-      const aiLabel = {_safe_json_for_script(ai_label)};
-      const rawData = JSON.parse(document.getElementById('xray-data').textContent || '[]');
-      const PAGE_SIZE = 25;
-      let currentFilter = 'all';
-      let currentQuery = '';
-      let currentPage = 1;
-      let openStt = null;
-
-      function esc(str) {{
-        return String(str == null ? '' : str)
-          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-      }}
-
-      function getFiltered() {{
-        const q = currentQuery.trim().toLowerCase();
-        return rawData.filter(item => {{
-          if (currentFilter === 'POS' && item.polarity_label !== 'POS') return false;
-          if (currentFilter === 'NEU' && item.polarity_label !== 'NEU') return false;
-          if (currentFilter === 'NEG' && item.polarity_label !== 'NEG') return false;
-          if (currentFilter === 'needs_audit' && !item.needs_audit) return false;
-          if (currentFilter === 'sarcasm' && !item.has_sarcasm_signal && !item.gemma_is_sarcasm) return false;
-          if (currentFilter === 'disagree' && !item.has_disagreement) return false;
-          if (currentFilter === 'on_topic' && !item.is_on_topic) return false;
-          if (!q) return true;
-          return (
-            item.original_text.toLowerCase().includes(q) ||
-            item.username.toLowerCase().includes(q) ||
-            item.cleaned_text.toLowerCase().includes(q)
-          );
-        }});
-      }}
-
-      function renderDrawer(item) {{
-        const votesHtml = item.votes.map(v =>
-          `<div class="vote-chip"><span>${{esc(v.name)}}:</span> <span class="lbl-${{esc(v.pred)}}">${{esc(v.pred)}}</span></div>`
-        ).join('');
-        const terms = item.matched_video_terms.length ? item.matched_video_terms.join(', ') : '—';
-        const gemmaBlock = item.gemma_audited
-          ? `<div style="margin-top:8px"><strong>${{esc(aiLabel)}} Audit:</strong> <span class="lbl-${{esc(item.gemma_polarity)}}">${{esc(item.gemma_polarity)}}</span> (${{esc(item.gemma_emotion_vi)}}) — ${{esc(item.gemma_reason)}}</div>`
-          : '';
-        return `
-          <tr class="xray-drawer"><td colspan="7">
-            <div class="xray-grid">
-              <div>
-                <div><strong>1. Tiền xử lý &amp; Ngữ cảnh video</strong></div>
-                <div style="margin-top:4px;font-size:12.5px">
-                  <div><span class="lbl">Làm sạch:</span> ${{esc(item.cleaned_text)}}</div>
-                  <div><span class="lbl">Tách từ:</span> ${{esc(item.segmented_text)}}</div>
-                  <div><span class="lbl">Liên quan video:</span> ${{item.is_on_topic ? 'Có' : 'Không'}} (score ${{item.context_relevance}}) | <span class="lbl">Từ khóa khớp:</span> ${{esc(terms)}}</div>
-                  <div><span class="lbl">Context alignment:</span> ${{esc(item.context_alignment || '—')}}</div>
-                </div>
-              </div>
-              <div>
-                <div><strong>2. Kết quả tổ hợp cuối</strong></div>
-                <div style="margin-top:6px">
-                  <div class="dist-bar" style="height:12px">
-                    <span class="seg-pos" style="width:${{item.score_POS}}%"></span>
-                    <span class="seg-neu" style="width:${{item.score_NEU}}%"></span>
-                    <span class="seg-neg" style="width:${{item.score_NEG}}%"></span>
-                  </div>
-                  <div class="dist-legend">
-                    <span class="c-pos">POS ${{item.score_POS}}%</span>
-                    <span class="c-neu">NEU ${{item.score_NEU}}%</span>
-                    <span class="c-neg">NEG ${{item.score_NEG}}%</span>
-                  </div>
-                  <div style="font-size:12.5px">
-                    Điểm cực tính: <strong>${{item.polarity_score}}</strong> |
-                    Cảm xúc cuối: <strong>${{esc(item.emotion_vi)}}</strong> (${{item.emotion_confidence}}%)
-                  </div>
-                  ${{gemmaBlock}}
-                </div>
-              </div>
-            </div>
-            <div style="margin-top:10px">
-              <strong>3. Phiếu bầu từng mô hình theo họ:</strong>
-              <div class="vote-grid">${{votesHtml}}</div>
-            </div>
-          </td></tr>
-        `;
-      }}
-
-      function render() {{
-        const filtered = getFiltered();
-        const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-        if (currentPage > totalPages) currentPage = totalPages;
-        const start = (currentPage - 1) * PAGE_SIZE;
-        const pageItems = filtered.slice(start, start + PAGE_SIZE);
-
-        document.getElementById('xrayCount').textContent =
-          `Hiển thị ${{pageItems.length}} / ${{filtered.length}} bình luận khớp điều kiện (Tổng ${{rawData.length}}). Bấm vào dòng bất kỳ để mở X-Ray.`;
-        document.getElementById('pageInfo').textContent = `Trang ${{currentPage}} / ${{totalPages}}`;
-        document.getElementById('prevPage').disabled = currentPage <= 1;
-        document.getElementById('nextPage').disabled = currentPage >= totalPages;
-
-        const tbody = document.getElementById('xrayBody');
-        tbody.innerHTML = pageItems.map(item => {{
-          const flags = [];
-          if (item.needs_audit) flags.push('<span class="badge badge-blue">Ca khó</span>');
-          if (item.has_sarcasm_signal || item.gemma_is_sarcasm) flags.push('<span class="badge badge-red">Mỉa mai</span>');
-          if (item.has_disagreement) flags.push('<span class="badge badge-gray">Bất đồng</span>');
-          if (item.is_on_topic) flags.push('<span class="badge badge-green">Bám video</span>');
-          const rowHtml = `
-            <tr class="xray-row" data-stt="${{item.stt}}">
-              <td>${{item.stt}}</td>
-              <td class="txt-cell"><strong>@${{esc(item.username || 'user')}}</strong>: ${{esc(item.original_text)}}</td>
-              <td><span class="lbl-${{esc(item.polarity_label)}}">${{esc(item.polarity_vi)}}</span> <small>(${{item.polarity_confidence}}%)</small></td>
-              <td>${{esc(item.emotion_vi)}} <small>(${{item.emotion_confidence}}%)</small></td>
-              <td>${{item.likes}}</td>
-              <td>${{esc(item.language)}}</td>
-              <td>${{flags.join(' ') || '—'}}</td>
-            </tr>
-          `;
-          return openStt === item.stt ? rowHtml + renderDrawer(item) : rowHtml;
-        }}).join('');
-      }}
-
-      document.getElementById('xrayBody').addEventListener('click', function (e) {{
-        const tr = e.target.closest('tr.xray-row');
-        if (!tr) return;
-        const stt = Number(tr.dataset.stt);
-        openStt = openStt === stt ? null : stt;
-        render();
-      }});
-
-      document.getElementById('xraySearch').addEventListener('input', function (e) {{
-        currentQuery = e.target.value;
-        currentPage = 1;
-        render();
-      }});
-
-      document.getElementById('xrayFilters').addEventListener('click', function (e) {{
-        const btn = e.target.closest('button.f-btn');
-        if (!btn) return;
-        document.querySelectorAll('#xrayFilters .f-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        currentFilter = btn.dataset.filter;
-        currentPage = 1;
-        render();
-      }});
-
-      document.getElementById('prevPage').addEventListener('click', function () {{
-        if (currentPage > 1) {{ currentPage--; render(); }}
-      }});
-      document.getElementById('nextPage').addEventListener('click', function () {{
-        currentPage++; render();
-      }});
-
-      render();
-    }})();
-  </script>
+  <script>{_HTML_SCRIPT}</script>
 </body>
 </html>
 """

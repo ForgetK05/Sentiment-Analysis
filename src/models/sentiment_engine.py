@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import logging
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -18,6 +20,13 @@ from src.models.classical_ml import (
     ClassicalMLSuite,
 )
 from src.preprocessing.text_cleaner import PreprocessedComment
+from src.runtime_profile import (
+    RuntimeProfile,
+    apply_cpu_thread_settings,
+    detect_runtime_profile,
+)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_VISOBERT_MODEL = "5CD-AI/Vietnamese-Sentiment-visobert"
 DEFAULT_PHOBERT_SENTIMENT_MODEL = "wonrax/phobert-base-vietnamese-sentiment"
@@ -275,7 +284,7 @@ def compute_polarity_score(
 
 
 class _HFSequenceClassifier:
-    """Wrapper chuẩn cho Transformer sequence classification chạy trên CPU (bảo vệ 4GB VRAM)."""
+    """Wrapper chuẩn cho Transformer sequence classification với tối ưu GPU/CPU & fallback an toàn."""
 
     def __init__(
         self,
@@ -284,49 +293,124 @@ class _HFSequenceClassifier:
         device: str = "cpu",
         batch_size: int = 32,
         max_length: int = 256,
+        use_fp16: bool = False,
+        sequential_offload: bool = False,
+        cpu_quantize: bool = False,
+        runtime_profile: RuntimeProfile | None = None,
     ) -> None:
         self.model_name = model_name
         self.label_normalizer = label_normalizer
         self.device = device
         self.batch_size = max(1, int(batch_size))
         self.max_length = max(16, int(max_length))
+        self.use_fp16 = bool(use_fp16)
+        self.sequential_offload = bool(sequential_offload)
+        self.cpu_quantize = bool(cpu_quantize)
+        self.runtime_profile = runtime_profile
         self._tokenizer: Any = None
         self._model: Any = None
         self._id2label: dict[int, str] = {}
+        self._quantized: bool = False
+
+    def _record_fallback(self, note: str) -> None:
+        logger.warning(note)
+        if self.runtime_profile is not None and note not in self.runtime_profile.fallback_notes:
+            self.runtime_profile.fallback_notes.append(note)
+
+    def _apply_cpu_int8_quantization(self) -> None:
+        if self._quantized or self._model is None:
+            return
+        import torch
+
+        try:
+            self._model = torch.ao.quantization.quantize_dynamic(
+                self._model, {torch.nn.Linear}, dtype=torch.qint8
+            )
+            self._quantized = True
+        except Exception as exc:
+            logger.warning(
+                "Dynamic INT8 quantization failed for %s (%s); using FP32 CPU.",
+                self.model_name,
+                exc,
+            )
 
     def load(self) -> None:
         if self._tokenizer is not None and self._model is not None:
             return
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self._model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
-        self._model.to(self.device)
+        try:
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name, local_files_only=True
+            )
+        except OSError:
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name, local_files_only=False
+            )
+
+        try:
+            self._model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, local_files_only=True
+            )
+        except OSError:
+            self._model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, local_files_only=False
+            )
+
         self._model.eval()
+        if self.device == "cuda" and self.sequential_offload:
+            self._model.to("cpu")
+        elif self.device == "cpu":
+            if self.cpu_quantize:
+                self._apply_cpu_int8_quantization()
+            else:
+                self._model.to("cpu")
+        else:
+            try:
+                self._model.to(self.device)
+            except Exception as exc:
+                self._record_fallback(
+                    f"{self.model_name}: failed moving model to {self.device} ({exc}); falling back to CPU."
+                )
+                self.device = "cpu"
+                self.use_fp16 = False
+                self.sequential_offload = False
+                self._model.to("cpu")
+                if self.cpu_quantize:
+                    self._apply_cpu_int8_quantization()
+
         raw_map = getattr(self._model.config, "id2label", None) or {}
         self._id2label = {
             int(idx): self.label_normalizer(lbl, int(idx))
             for idx, lbl in raw_map.items()
         }
 
-    def predict_probs(
-        self, texts: Sequence[str], target_labels: Sequence[str], show_progress: bool = False
+    def _run_batched_inference(
+        self,
+        texts: Sequence[str],
+        target_labels: Sequence[str],
+        device: str,
+        batch_size: int,
+        use_fp16: bool,
+        show_progress: bool = False,
     ) -> list[dict[str, float]]:
-        if not texts:
-            return []
-        self.load()
         import torch
 
         results: list[dict[str, float]] = []
-        starts = range(0, len(texts), self.batch_size)
+        starts = range(0, len(texts), batch_size)
         iterator = (
             tqdm(starts, desc=f"Model {self.model_name.split('/')[-1]}", unit="batch")
             if show_progress
             else starts
         )
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.float16)
+            if device == "cuda" and use_fp16
+            else contextlib.nullcontext()
+        )
         with torch.inference_mode():
             for start in iterator:
-                batch = [str(t) for t in texts[start : start + self.batch_size]]
+                batch = [str(t) for t in texts[start : start + batch_size]]
                 encoded = self._tokenizer(
                     batch,
                     padding=True,
@@ -334,9 +418,10 @@ class _HFSequenceClassifier:
                     max_length=self.max_length,
                     return_tensors="pt",
                 )
-                encoded = {k: v.to(self.device) for k, v in encoded.items()}
-                logits = self._model(**encoded).logits
-                probs = torch.softmax(logits, dim=-1).cpu().tolist()
+                encoded = {k: v.to(device) for k, v in encoded.items()}
+                with amp_ctx:
+                    logits = self._model(**encoded).logits
+                probs = torch.softmax(logits.float(), dim=-1).cpu().tolist()
                 for row in probs:
                     score_map = {lbl: 0.0 for lbl in target_labels}
                     for idx, p in enumerate(row):
@@ -345,6 +430,133 @@ class _HFSequenceClassifier:
                             score_map[norm_lbl] += float(p)
                     results.append({k: round(v, 4) for k, v in score_map.items()})
         return results
+
+    def predict_proba(
+        self, texts: Sequence[str], target_labels: Sequence[str], show_progress: bool = False
+    ) -> list[dict[str, float]]:
+        if not texts:
+            return []
+        self.load()
+        import torch
+
+        str_texts = [str(t) for t in texts]
+        unique_map: dict[str, int] = {}
+        unique_texts: list[str] = []
+        orig_to_unique: list[int | None] = []
+        for s in str_texts:
+            if not s.strip():
+                orig_to_unique.append(None)
+                continue
+            u_idx = unique_map.get(s)
+            if u_idx is None:
+                u_idx = len(unique_texts)
+                unique_map[s] = u_idx
+                unique_texts.append(s)
+            orig_to_unique.append(u_idx)
+
+        empty_fallback: dict[str, float] = {}
+        if target_labels:
+            uniform_val = round(1.0 / len(target_labels), 4)
+            empty_fallback = {lbl: uniform_val for lbl in target_labels}
+
+        if not unique_texts:
+            return [dict(empty_fallback) for _ in str_texts]
+
+        # Sort by descending length to minimize padding per batch, then restore original order.
+        sorted_order = sorted(
+            range(len(unique_texts)),
+            key=lambda i: len(unique_texts[i]),
+            reverse=True,
+        )
+        sorted_texts = [unique_texts[i] for i in sorted_order]
+
+        sorted_probs: list[dict[str, float]] | None = None
+        if self.device in {"cuda", "mps"}:
+            oom_err_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", RuntimeError)
+            cur_batch_size = self.batch_size
+            while True:
+                try:
+                    if self.device == "cuda" and self.sequential_offload:
+                        self._model.to("cuda")
+                    sorted_probs = self._run_batched_inference(
+                        sorted_texts,
+                        target_labels,
+                        device=self.device,
+                        batch_size=cur_batch_size,
+                        use_fp16=self.use_fp16,
+                        show_progress=show_progress,
+                    )
+                    break
+                except (RuntimeError, oom_err_cls) as exc:
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    elif self.device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                        try:
+                            torch.mps.empty_cache()
+                        except Exception:
+                            pass
+
+                    if cur_batch_size > 8:
+                        next_batch = max(8, cur_batch_size // 2)
+                        logger.warning(
+                            "%s %s error at batch_size=%d (%s); retrying with batch_size=%d.",
+                            self.model_name,
+                            self.device,
+                            cur_batch_size,
+                            exc,
+                            next_batch,
+                        )
+                        cur_batch_size = next_batch
+                        continue
+
+                    self._record_fallback(
+                        f"{self.model_name}: {self.device} inference failed at batch_size={cur_batch_size} ({exc}); falling back to CPU."
+                    )
+                    self.device = "cpu"
+                    self.use_fp16 = False
+                    self.sequential_offload = False
+                    self._model.to("cpu")
+                    if self.cpu_quantize:
+                        self._apply_cpu_int8_quantization()
+                    break
+                finally:
+                    if self.sequential_offload:
+                        try:
+                            self._model.to("cpu")
+                        except Exception:
+                            pass
+                        if torch.cuda.is_available():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+
+        if sorted_probs is None:
+            sorted_probs = self._run_batched_inference(
+                sorted_texts,
+                target_labels,
+                device="cpu",
+                batch_size=self.batch_size,
+                use_fp16=False,
+                show_progress=show_progress,
+            )
+
+        unique_probs: list[dict[str, float]] = [{} for _ in range(len(unique_texts))]
+        for sorted_pos, orig_u_idx in enumerate(sorted_order):
+            unique_probs[orig_u_idx] = sorted_probs[sorted_pos]
+
+        return [
+            dict(unique_probs[u_idx]) if u_idx is not None else dict(empty_fallback)
+            for u_idx in orig_to_unique
+        ]
+
+    def predict_probs(
+        self, texts: Sequence[str], target_labels: Sequence[str], show_progress: bool = False
+    ) -> list[dict[str, float]]:
+        return self.predict_proba(texts, target_labels, show_progress=show_progress)
 
 
 def _norm_vi_polarity_label(raw_label: str, idx: int) -> str:
@@ -412,59 +624,76 @@ class CommentAnalyzer:
         classical_cache_dir: str | Path = DEFAULT_CACHE_DIR,
         engine_mode: str = "hybrid",
         full_models: bool = False,
-        device: str = "cpu",
-        batch_size: int = 32,
+        device: str = "auto",
+        batch_size: int | None = None,
         max_length: int = 256,
+        cpu_quantize: bool = False,
+        min_dl_lang_count: int = 5,
+        runtime_profile: RuntimeProfile | None = None,
     ) -> None:
         raw_mode = str(engine_mode or "hybrid").strip().lower()
         self.engine_mode = (
             "classical" if raw_mode in {"classical", "ml", "classical_ml"} else "hybrid"
         )
         self.full_models = bool(full_models)
-        self.device = device
-        self.batch_size = max(1, int(batch_size))
+        self.runtime_profile = (
+            runtime_profile
+            if runtime_profile is not None
+            else detect_runtime_profile(requested_device=device, cpu_quantize=cpu_quantize)
+        )
+        apply_cpu_thread_settings(self.runtime_profile)
+
+        self.requested_device = device
+        self.device = self.runtime_profile.dl_device
+        self.cpu_quantize = bool(cpu_quantize or self.runtime_profile.dl_cpu_quantize)
+        self.min_dl_lang_count = max(0, int(min_dl_lang_count))
+        self.batch_size = (
+            max(1, int(batch_size))
+            if batch_size is not None
+            else self.runtime_profile.dl_batch_size
+        )
         self.max_length = max(16, int(max_length))
 
         self.classical_suite = ClassicalMLSuite(cache_dir=classical_cache_dir)
         self.lexicon_scorer = BilingualLexiconScorer()
 
+        hf_kwargs = {
+            "device": self.device,
+            "batch_size": self.batch_size,
+            "max_length": self.max_length,
+            "use_fp16": self.runtime_profile.dl_use_fp16,
+            "sequential_offload": self.runtime_profile.dl_sequential_offload,
+            "cpu_quantize": self.cpu_quantize,
+            "runtime_profile": self.runtime_profile,
+        }
+
         # Nhánh Tiếng Việt (lazy load)
         self.vi_visobert = _HFSequenceClassifier(
             model_name=visobert_model,
             label_normalizer=_norm_vi_polarity_label,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
+            **hf_kwargs,
         )
         self.vi_phobert_sentiment = _HFSequenceClassifier(
             model_name=phobert_sentiment_model,
             label_normalizer=_norm_vi_polarity_label,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
+            **hf_kwargs,
         )
         self.vi_phobert_emotion = _HFSequenceClassifier(
             model_name=phobert_emotion_model,
             label_normalizer=_norm_emotion_label,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
+            **hf_kwargs,
         )
 
         # Nhánh Tiếng Anh (lazy load)
         self.en_roberta_sentiment = _HFSequenceClassifier(
             model_name=en_sentiment_model,
             label_normalizer=_norm_en_polarity_label,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
+            **hf_kwargs,
         )
         self.en_roberta_emotion = _HFSequenceClassifier(
             model_name=en_emotion_model,
             label_normalizer=_norm_emotion_label,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
+            **hf_kwargs,
         )
 
         self.last_model_timings: dict[str, float] = {}
@@ -632,6 +861,7 @@ class CommentAnalyzer:
         show_progress: bool = True,
     ) -> tuple[list[AnalyzedComment], dict[str, Any]]:
         """Phân tích toàn bộ comment hợp lệ (tự định tuyến VI/EN qua mô hình đúng ngôn ngữ)."""
+        t_stage3_start = time.perf_counter()
         media_dict = _coerce_media_dict(media_result)
         protected_media_terms = self._extract_protected_media_terms(media_dict)
         context_meta_text = " ".join(
@@ -656,6 +886,22 @@ class CommentAnalyzer:
 
         timings: dict[str, Any] = {}
         run_dl = self.engine_mode != "classical"
+        skipped_dl_langs: dict[str, int] = {}
+        run_dl_vi = False
+        run_dl_en = False
+        if run_dl:
+            if vi_positions:
+                if 0 < len(vi_positions) < self.min_dl_lang_count:
+                    skipped_dl_langs["vi"] = len(vi_positions)
+                else:
+                    run_dl_vi = True
+            if en_positions:
+                if 0 < len(en_positions) < self.min_dl_lang_count:
+                    skipped_dl_langs["en"] = len(en_positions)
+                else:
+                    run_dl_en = True
+        if skipped_dl_langs:
+            timings["dl_skipped_minority_langs"] = skipped_dl_langs
 
         # 1. Nạp và chạy Classical ML song ngữ
         t0 = time.perf_counter()
@@ -674,6 +920,7 @@ class CommentAnalyzer:
 
         # Chỉ chạy ML Emotion khi dùng chế độ classical hoặc bật full_models
         classical_emo_all: dict[str, list[dict[str, Any]]] = {}
+        minority_emo_probs: dict[int, dict[str, float]] = {}
         if (not run_dl) or self.full_models:
             t2 = time.perf_counter()
             classical_emo_all = self.classical_suite.predict_emotion_all(
@@ -681,6 +928,18 @@ class CommentAnalyzer:
             )
             timings["classical_ml_emotion_sec"] = round(time.perf_counter() - t2, 3)
             timings["ml_emo_model_timings_sec"] = dict(self.classical_suite.last_emotion_timings)
+        elif skipped_dl_langs:
+            skipped_positions = [i for i, l in enumerate(languages) if l in skipped_dl_langs]
+            if skipped_positions:
+                min_emo = self.classical_suite.predict_emotion_all(
+                    [segmented_texts[i] for i in skipped_positions],
+                    languages=[languages[i] for i in skipped_positions],
+                    full_models=False,
+                )
+                min_ens_rows = min_emo.get("emo_ensemble") or []
+                for pos, row in zip(skipped_positions, min_ens_rows):
+                    if isinstance(row, dict) and row.get("scores"):
+                        minority_emo_probs[pos] = row["scores"]
 
         # 2. Chạy Bilingual Lexicon + Rules
         t3 = time.perf_counter()
@@ -689,12 +948,12 @@ class CommentAnalyzer:
         )
         timings["lexicon_rules_sec"] = round(time.perf_counter() - t3, 3)
 
-        # 3. Chạy Deep Learning chuyên biệt theo ngôn ngữ (chỉ khi engine_mode == "hybrid")
+        # 3. Chạy Deep Learning chuyên biệt theo ngôn ngữ (chỉ khi engine_mode == "hybrid" và đủ ngưỡng min_dl_lang_count)
         viso_probs_all: list[dict[str, float] | None] = [None] * n_valid
         dl_primary_probs_all: list[dict[str, float] | None] = [None] * n_valid
         dl_emo_probs_all: list[dict[str, float] | None] = [None] * n_valid
 
-        if run_dl and vi_positions:
+        if run_dl_vi:
             vi_clean = [cleaned_texts[i] for i in vi_positions]
             vi_seg = [segmented_texts[i] for i in vi_positions]
 
@@ -721,7 +980,7 @@ class CommentAnalyzer:
                 dl_primary_probs_all[pos] = pp
                 dl_emo_probs_all[pos] = ep
 
-        if run_dl and en_positions:
+        if run_dl_en:
             en_clean = [cleaned_texts[i] for i in en_positions]
 
             t_er = time.perf_counter()
@@ -779,8 +1038,9 @@ class CommentAnalyzer:
             emo_ens_res = _pick_pred(classical_emo_all, "emo_ensemble", pos_idx)
             emo_ml_label = emo_ens_res["label"]
 
-            if run_dl:
-                dl_probs = dl_primary_probs_all[pos_idx] or {"POS": 0.33, "NEG": 0.33, "NEU": 0.34}
+            used_dl_for_item = run_dl and (dl_primary_probs_all[pos_idx] is not None)
+            if used_dl_for_item:
+                dl_probs = dl_primary_probs_all[pos_idx]
                 dl_lbl = max(dl_probs, key=dl_probs.get)  # type: ignore[arg-type]
                 viso_probs = viso_probs_all[pos_idx]
                 viso_lbl = max(viso_probs, key=viso_probs.get) if viso_probs else ""  # type: ignore[arg-type]
@@ -790,7 +1050,11 @@ class CommentAnalyzer:
                 dl_lbl = ""
                 viso_probs = None
                 viso_lbl = ""
-                raw_emo_probs = emo_ens_res["scores"] or {"Other": 1.0}
+                raw_emo_probs = (
+                    emo_ens_res["scores"]
+                    or minority_emo_probs.get(pos_idx)
+                    or {"Other": 1.0}
+                )
 
             emo_probs = self._apply_emotion_cues(
                 raw_emo_probs,
@@ -802,7 +1066,7 @@ class CommentAnalyzer:
 
             # Tổ hợp xác suất theo trọng số động dựa trên độ tự tin từng nhánh
             hybrid_probs: dict[str, float] = {}
-            if run_dl and dl_probs is not None:
+            if used_dl_for_item and dl_probs is not None:
                 if lang == "vi" and viso_probs is not None:
                     w_dl = self._branch_weight(0.40, dl_probs)
                     w_viso = self._branch_weight(0.20, viso_probs)
@@ -894,7 +1158,7 @@ class CommentAnalyzer:
 
             # Giảm gán nhầm nhãn cảm xúc mạnh (Anger/Sadness...) trên bình luận EN trung tính khi chạy Classical ML
             if (
-                not run_dl
+                not used_dl_for_item
                 and lang == "en"
                 and pol_label == "NEU"
                 and emo_label != "Other"
@@ -923,7 +1187,7 @@ class CommentAnalyzer:
                 media_dict=media_dict,
             )
 
-            if run_dl:
+            if used_dl_for_item:
                 needs_audit = (
                     (bool(viso_lbl) and dl_lbl != viso_lbl)
                     or (bool(nbsvm_res["label"]) and svm_res["label"] != nbsvm_res["label"])
@@ -985,9 +1249,9 @@ class CommentAnalyzer:
                     context_relevance=round(context_relevance, 4),
                     matched_video_terms=matched_video_terms,
                     context_alignment=context_alignment,
-                    pred_phobert=(dl_lbl if lang == "vi" else "") if run_dl else "",
-                    pred_roberta=(dl_lbl if lang == "en" else "") if run_dl else "",
-                    dl_primary_model=("PhoBERT" if lang == "vi" else "Twitter-RoBERTa") if run_dl else "",
+                    pred_phobert=(dl_lbl if lang == "vi" else "") if used_dl_for_item else "",
+                    pred_roberta=(dl_lbl if lang == "en" else "") if used_dl_for_item else "",
+                    dl_primary_model=("PhoBERT" if lang == "vi" else "Twitter-RoBERTa") if used_dl_for_item else "",
                     pred_cnb=cnb_res["label"],
                     pred_ridge=ridge_res["label"],
                     pred_sgd=sgd_res["label"],
@@ -1005,8 +1269,50 @@ class CommentAnalyzer:
                 )
             )
 
+        timings["stage3_total_sec"] = round(time.perf_counter() - t_stage3_start, 3)
         self.last_model_timings = timings
         return analyzed, timings
+
+    @staticmethod
+    def _build_confidence_distribution(items: Sequence[AnalyzedComment]) -> dict[str, Any]:
+        buckets = [
+            {"key": "high", "label": "Cao (≥80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+            {"key": "medium", "label": "Trung bình (65–80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+            {"key": "review", "label": "Cần rà soát (<65%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
+        ]
+        agree_cnt = 0
+        comparable_cnt = 0
+        for a in items:
+            conf = float(a.polarity_confidence or 0.0)
+            if conf >= 0.80:
+                bucket = buckets[0]
+            elif conf >= 0.65:
+                bucket = buckets[1]
+            else:
+                bucket = buckets[2]
+
+            pol = a.polarity_label
+            if pol == "POS":
+                bucket["pos"] += 1
+            elif pol == "NEG":
+                bucket["neg"] += 1
+            else:
+                bucket["neu"] += 1
+            bucket["total"] += 1
+
+            branch_pred = a.pred_dl_primary or a.pred_ml_ensemble
+            if branch_pred:
+                comparable_cnt += 1
+                if branch_pred == pol:
+                    agree_cnt += 1
+
+        branch_agreement_pct = (
+            round(agree_cnt * 100.0 / comparable_cnt, 2) if comparable_cnt > 0 else 0.0
+        )
+        return {
+            "buckets": buckets,
+            "branch_agreement_pct": branch_agreement_pct,
+        }
 
     def summarize(
         self,
@@ -1023,6 +1329,7 @@ class CommentAnalyzer:
         pol_counts = {"POS": 0, "NEG": 0, "NEU": 0}
         emo_counts = {lbl: 0 for lbl in EMOTION_LABELS}
         lang_counts = {"vi": 0, "en": 0}
+        confidence_distribution = self._build_confidence_distribution(items)
 
         if total == 0:
             return {
@@ -1039,6 +1346,8 @@ class CommentAnalyzer:
                 "avg_confidence": 0.0,
                 "overall_tendency": "Không có dữ liệu",
                 "sarcasm_flagged_count": 0,
+                "confidence_distribution": confidence_distribution,
+                "runtime_profile": self.runtime_profile.to_dict(),
                 "classical_ml_benchmark": self._compact_benchmark_metrics(
                     self.classical_suite.benchmark_metrics, self.classical_suite.cache_dir
                 ),
@@ -1135,6 +1444,8 @@ class CommentAnalyzer:
             "avg_confidence": round(conf_sum / total, 4),
             "overall_tendency": tendency,
             "sarcasm_flagged_count": sarcasm_count,
+            "confidence_distribution": confidence_distribution,
+            "runtime_profile": self.runtime_profile.to_dict(),
             "classical_ml_benchmark": self._compact_benchmark_metrics(
                 self.classical_suite.benchmark_metrics, self.classical_suite.cache_dir
             ),
@@ -1142,3 +1453,14 @@ class CommentAnalyzer:
             "top_examples": top_examples,
             "on_topic_summary": on_topic_summary,
         }
+
+    def summarize_sentiments(
+        self,
+        analyzed: Sequence[AnalyzedComment],
+        deduplicate_stats: bool = False,
+        top_k: int = 3,
+    ) -> dict[str, Any]:
+        return self.summarize(analyzed, deduplicate_stats=deduplicate_stats, top_k=top_k)
+
+
+SentimentEngine = CommentAnalyzer

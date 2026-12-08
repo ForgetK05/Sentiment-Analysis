@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
+import os
 import re
+import sys
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -33,7 +37,7 @@ from sklearn.svm import SVC, LinearSVC
 
 from src.preprocessing.text_cleaner import clean_comment_text
 
-ML_BUNDLE_SCHEMA_VERSION = 3
+ML_BUNDLE_SCHEMA_VERSION = 4
 POLARITY_LABELS = ("POS", "NEU", "NEG")
 POLARITY_MODEL_KEYS = (
     "tfidf_nb",
@@ -59,17 +63,30 @@ EMOTION_MODEL_KEYS = (
 )
 
 CORE_POLARITY_MODEL_KEYS = (
-    "tfidf_cnb",
     "tfidf_lr",
+    "tfidf_ridge",
+    "tfidf_sgd",
     "tfidf_svm",
+    "tfidf_nbsvm",
+    "ml_ensemble",
+)
+EXTENDED_POLARITY_MODEL_KEYS = (
+    "tfidf_nb",
+    "tfidf_cnb",
+    "tfidf_rbf_svm",
     "tfidf_rf",
     "tfidf_tree",
-    "ml_ensemble",
+)
+SVD_POLARITY_MODEL_KEYS = (
+    "tfidf_rbf_svm",
+    "tfidf_rf",
+    "tfidf_tree",
 )
 
 CORE_EMOTION_MODEL_KEYS = (
-    "emo_cnb",
     "emo_lr",
+    "emo_ridge",
+    "emo_sgd",
     "emo_svm",
     "emo_ensemble",
 )
@@ -142,18 +159,18 @@ POLARITY_MODEL_META: dict[str, dict[str, str]] = {
     "tfidf_rf": {
         "display_name": "SVD+Social + Random Forest",
         "short_name": "Random Forest",
-        "family": "Classical ML (Tree Bagging)",
-        "family_vi": "Cây quyết định (Bagging)",
+        "family": "Classical ML (Tree-based)",
+        "family_vi": "Cây quyết định (Tree-based)",
         "family_color": "#14b8a6",
-        "desc_vi": "Bỏ phiếu từ 150 cây quyết định độc lập trên đặc trưng SVD + 15 tín hiệu MXH.",
+        "desc_vi": "Bỏ phiếu từ 150 cây quyết định độc lập trên đặc trưng SVD(96) + 15 tín hiệu MXH.",
     },
     "tfidf_tree": {
         "display_name": "SVD+Social + HistGradientBoosting",
         "short_name": "HistGradientBoosting",
-        "family": "Classical ML (Tree Boosting)",
-        "family_vi": "Cây quyết định (Boosting)",
+        "family": "Classical ML (Tree-based)",
+        "family_vi": "Cây quyết định (Tree-based)",
         "family_color": "#f59e0b",
-        "desc_vi": "Chuỗi cây tăng cường tuần tự sửa lỗi của cây trước trên đặc trưng SVD + MXH.",
+        "desc_vi": "Chuỗi cây tăng cường tuần tự sửa lỗi của cây trước trên đặc trưng SVD(96) + MXH.",
     },
     "ml_ensemble": {
         "display_name": "Classical ML Meta-Ensemble",
@@ -533,7 +550,7 @@ _FALLBACK_EN_POLARITY_DATA: list[tuple[str, str]] = [
     ("no more love so sad crying", "NEG"),
 ]
 
-_SUPPLEMENT_EN_EMOTION_DATA: list[tuple[str, str]] = [
+_SUPPLEMENT_EN_EMOTION_TRAIN: list[tuple[str, str]] = [
     ("this makes me so angry mad furious hate it", "Anger"),
     ("wtf stop doing this so annoying pissed off", "Anger"),
     ("shut up stop ruining everything i am furious", "Anger"),
@@ -556,6 +573,8 @@ _SUPPLEMENT_EN_EMOTION_DATA: list[tuple[str, str]] = [
     ("so cringe and toxic i want to throw up", "Disgust"),
     ("vile nasty attitude completely grossed out", "Disgust"),
     ("literally unwatchable garbage content gross", "Disgust"),
+    ("sickening hypocrisy ew why is this even allowed", "Disgust"),
+    ("revolting clout chasing behavior so nasty", "Disgust"),
     ("no way what is this i am witnessing omg shocked", "Surprise"),
     ("unbelievable plot twist unexpected surprise", "Surprise"),
     ("wait what just happened my jaw dropped", "Surprise"),
@@ -566,6 +585,33 @@ _SUPPLEMENT_EN_EMOTION_DATA: list[tuple[str, str]] = [
     ("watching this at 2am on my feed today", "Other"),
     ("here is the timestamp for the background audio", "Other"),
     ("commenting to save this video for later", "Other"),
+    ("who else came here from the fyp page", "Other"),
+    ("what filter or editing app did you use", "Other"),
+]
+
+_SUPPLEMENT_EN_EMOTION_TEST: list[tuple[str, str]] = [
+    ("this stupid decision pisses me off so much", "Anger"),
+    ("get this nonsense out of my feed right now", "Anger"),
+    ("breaks my heart every time i hear that song", "Sadness"),
+    ("feeling down and missing the old days tonight", "Sadness"),
+    ("that sudden jump scare almost gave me a heart attack", "Fear"),
+    ("walking alone in that dark hallway sounds terrifying", "Fear"),
+    ("the transitions in this fan edit are pure art", "Enjoyment"),
+    ("cheering so loud for this comeback love the energy", "Enjoyment"),
+    ("yuck that is genuinely foul and hard to look at", "Disgust"),
+    ("such a slimy dishonest grift makes my stomach turn", "Disgust"),
+    ("cringing so hard at this shameless fake apology", "Disgust"),
+    ("that attitude is rotten and utterly repulsive", "Disgust"),
+    ("filthy clickbait garbage ruins the whole platform", "Disgust"),
+    ("cannot stand this pretentious disgusting nonsense", "Disgust"),
+    ("wait did they actually announce a sequel just now", "Surprise"),
+    ("never expected that cameo to show up at the end", "Surprise"),
+    ("scrolling through comments before watching part two", "Other"),
+    ("drop the link for the soundtrack in the caption", "Other"),
+    ("can somebody tell me what city this was filmed in", "Other"),
+    ("saving this tutorial to try over the weekend", "Other"),
+    ("anyone know the release date for the next chapter", "Other"),
+    ("first time seeing this creator on my timeline", "Other"),
 ]
 
 _EMOJI_PATTERN = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
@@ -665,6 +711,59 @@ class _SocialLexiconFeatureTransformer(BaseEstimator, TransformerMixin):
             )
 
         return sparse.csr_matrix(mat, dtype=np.float64)
+
+
+class _SharedSVDSocialTransformer(BaseEstimator, TransformerMixin):
+    """Nén phần TF-IDF thưa bằng TruncatedSVD(n_components=96) kiểu float32 và giữ 15 đặc trưng MXH."""
+
+    def __init__(
+        self,
+        n_components: int = 96,
+        n_social_features: int = 15,
+        random_state: int = 42,
+        dtype: Any = np.float32,
+    ) -> None:
+        self.n_components = n_components
+        self.n_social_features = n_social_features
+        self.random_state = random_state
+        self.dtype = dtype
+
+    def fit(self, X: Any, y: Any = None) -> "_SharedSVDSocialTransformer":
+        n_samples, total_cols = X.shape
+        n_soc = min(self.n_social_features, max(0, total_cols - 2))
+        self.n_social_used_ = n_soc
+        text_cols = total_cols - n_soc
+        if text_cols >= 3 and n_samples >= 3:
+            n_comp = min(self.n_components, text_cols - 1, n_samples - 1)
+            self.svd_: TruncatedSVD | None = TruncatedSVD(
+                n_components=n_comp, random_state=self.random_state
+            )
+            self.svd_.fit(X[:, :text_cols])
+        else:
+            self.svd_ = None
+        return self
+
+    def transform(self, X: Any) -> np.ndarray:
+        target_dtype = np.dtype(self.dtype) if self.dtype is not None else np.dtype(np.float32)
+        total_cols = X.shape[1]
+        n_soc = int(getattr(self, "n_social_used_", 0))
+        text_cols = total_cols - n_soc
+        if self.svd_ is not None:
+            left = np.asarray(self.svd_.transform(X[:, :text_cols]), dtype=target_dtype)
+        else:
+            raw_left = X[:, :text_cols]
+            left = np.asarray(
+                raw_left.toarray() if sparse.issparse(raw_left) else raw_left,
+                dtype=target_dtype,
+            )
+        if n_soc > 0:
+            raw_right = X[:, text_cols:]
+            right = np.asarray(
+                raw_right.toarray() if sparse.issparse(raw_right) else raw_right,
+                dtype=target_dtype,
+            )
+            return np.hstack([left, right]).astype(target_dtype, copy=False)
+        return left
 
 
 class _SVDSocialFeatureExtractor(BaseEstimator, TransformerMixin):
@@ -839,6 +938,56 @@ class _SubsampledClassifier(BaseEstimator, ClassifierMixin):
         return self.estimator_.predict(X)
 
 
+class _SmallBatchSafeRF(BaseEstimator, ClassifierMixin):
+    """Wrapper RandomForest dùng n_jobs=1 khi predict < 500 dòng để tránh overhead thread pool."""
+
+    def __init__(
+        self,
+        n_estimators: int = 150,
+        max_depth: int = 18,
+        min_samples_leaf: int = 3,
+        class_weight: str | None = "balanced_subsample",
+        n_jobs: int = -1,
+        small_batch_threshold: int = 500,
+        random_state: int = 42,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_samples_leaf = min_samples_leaf
+        self.class_weight = class_weight
+        self.n_jobs = n_jobs
+        self.small_batch_threshold = small_batch_threshold
+        self.random_state = random_state
+
+    def fit(self, X: Any, y: Sequence[str]) -> "_SmallBatchSafeRF":
+        self.estimator_ = RandomForestClassifier(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            min_samples_leaf=self.min_samples_leaf,
+            class_weight=self.class_weight,
+            n_jobs=self.n_jobs,
+            random_state=self.random_state,
+        )
+        self.estimator_.fit(X, y)
+        self.classes_ = np.asarray(self.estimator_.classes_, dtype=object)
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        n_rows = X.shape[0]
+        if n_rows < int(self.small_batch_threshold):
+            orig_n_jobs = getattr(self.estimator_, "n_jobs", self.n_jobs)
+            self.estimator_.n_jobs = 1
+            try:
+                return self.estimator_.predict_proba(X)
+            finally:
+                self.estimator_.n_jobs = orig_n_jobs
+        return self.estimator_.predict_proba(X)
+
+    def predict(self, X: Any) -> np.ndarray:
+        probs = self.predict_proba(X)
+        return self.classes_[np.argmax(probs, axis=1)]
+
+
 class _OOFStackingEnsemble(BaseEstimator):
     """Meta-learner LogisticRegression trên xác suất dự đoán của các mô hình ML thành phần."""
 
@@ -968,22 +1117,154 @@ class _WeightedSoftVoteEnsemble(BaseEstimator):
 
 for _ml_cls in (
     _SocialLexiconFeatureTransformer,
+    _SharedSVDSocialTransformer,
     _SVDSocialFeatureExtractor,
     _NBSVMClassifier,
     _SubsampledClassifier,
+    _SmallBatchSafeRF,
     _OOFStackingEnsemble,
     _WeightedSoftVoteEnsemble,
 ):
     _ml_cls.__module__ = "src.models.classical_ml"
 
 
-def _fast_segment_batch(texts: Sequence[str]) -> list[str]:
+def _atomic_joblib_dump(obj: Any, target_path: Path, compress: int = 1) -> None:
+    """Ghi joblib qua file .tmp rồi os.replace để tránh hỏng cache khi gián đoạn."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+    try:
+        joblib.dump(obj, tmp_path, compress=compress)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(text: str, target_path: Path) -> None:
+    """Ghi text UTF-8 qua file .tmp rồi os.replace nguyên tử."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _get_system_ram_gb() -> tuple[float | None, float | None]:
+    """Trả về (total_ram_gb, available_ram_gb) an toàn đa nền tảng."""
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        vm = psutil.virtual_memory()
+        return vm.total / (1024**3), vm.available / (1024**3)
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullTotalPhys / (1024**3), stat.ullAvailPhys / (1024**3)
+        except Exception:
+            pass
+    else:
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            avail_pages = os.sysconf("SC_AVPHYS_PAGES")
+            total = (page_size * phys_pages) / (1024**3)
+            avail = (page_size * avail_pages) / (1024**3)
+            return total, avail
+        except Exception:
+            pass
+    return None, None
+
+
+def _resolve_training_workers() -> int:
+    """Tính số worker song song an toàn theo CPU & RAM (tránh OOM / circular import)."""
+    try:
+        try:
+            from src.runtime_profile import detect_runtime_profile
+
+            prof = detect_runtime_profile()
+            ml_workers = getattr(prof, "ml_train_workers", None)
+            if isinstance(ml_workers, int) and ml_workers >= 1:
+                return max(1, min(4, ml_workers))
+        except Exception:
+            pass
+
+        cpu_count = os.cpu_count() or 1
+        if cpu_count <= 2:
+            return 1
+        total_gb, avail_gb = _get_system_ram_gb()
+        if total_gb is not None and total_gb < 6.0:
+            return 1
+        if avail_gb is not None and avail_gb < 2.5:
+            return 1
+        return min(4, max(1, cpu_count - 1))
+    except Exception:
+        return 1
+
+
+def _segment_chunk_worker(chunk: list[str]) -> list[str]:
+    from underthesea import word_tokenize
+
+    return [word_tokenize(str(t), format="text") for t in chunk]
+
+
+def _fast_segment_batch(texts: Sequence[str], workers: int | None = None) -> list[str]:
+    str_texts = [str(t) for t in texts]
+    if not str_texts:
+        return []
     try:
         from underthesea import word_tokenize
-
-        return [word_tokenize(str(t), format="text") for t in texts]
     except Exception:
-        return [str(t) for t in texts]
+        return str_texts
+
+    unique_texts = list(dict.fromkeys(str_texts))
+    eff_workers = _resolve_training_workers() if workers is None else max(1, int(workers))
+
+    seg_map: dict[str, str] | None = None
+    if len(str_texts) >= 1000 and len(unique_texts) >= 400 and eff_workers > 1:
+        try:
+            n_chunks = min(eff_workers * 2, len(unique_texts))
+            chunk_size = max(1, math.ceil(len(unique_texts) / n_chunks))
+            chunks = [
+                unique_texts[i : i + chunk_size]
+                for i in range(0, len(unique_texts), chunk_size)
+            ]
+            segmented_unique: list[str] = []
+            with ProcessPoolExecutor(max_workers=eff_workers) as executor:
+                for out_chunk in executor.map(_segment_chunk_worker, chunks):
+                    segmented_unique.extend(out_chunk)
+            if len(segmented_unique) == len(unique_texts):
+                seg_map = dict(zip(unique_texts, segmented_unique))
+        except Exception:
+            seg_map = None
+
+    if seg_map is None:
+        try:
+            seg_map = {t: word_tokenize(t, format="text") for t in unique_texts}
+        except Exception:
+            return str_texts
+
+    return [seg_map.get(t, t) for t in str_texts]
 
 
 def _normalize_corpus_texts(
@@ -991,6 +1272,7 @@ def _normalize_corpus_texts(
     labels: Sequence[str],
     language: str,
     segment_vi: bool = True,
+    workers: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """Chuẩn hóa đồng bộ clean_comment_text() giữa lúc train và inference."""
     clean_pairs: list[tuple[str, str]] = []
@@ -1003,7 +1285,7 @@ def _normalize_corpus_texts(
     norm_texts = [t for t, _ in clean_pairs]
     norm_labels = [l for _, l in clean_pairs]
     if language == "vi" and segment_vi:
-        norm_texts = _fast_segment_batch(norm_texts)
+        norm_texts = _fast_segment_batch(norm_texts, workers=workers)
     return norm_texts, norm_labels
 
 
@@ -1411,52 +1693,36 @@ def _extract_top_features(
         return {}
 
 
-def _build_tree_pipeline() -> Pipeline:
-    """Pipeline SVD (chỉ phần TF-IDF) + 15 Social Features nguyên bản + HistGradientBoosting."""
-    return Pipeline(
-        [
-            ("svd_soc", _SVDSocialFeatureExtractor(n_components=96, n_social_features=15, random_state=42)),
-            (
-                "hgb",
-                HistGradientBoostingClassifier(
-                    max_iter=200,
-                    learning_rate=0.07,
-                    max_depth=6,
-                    min_samples_leaf=20,
-                    l2_regularization=0.2,
-                    random_state=42,
-                ),
-            ),
-        ]
+def _build_tree_pipeline() -> HistGradientBoostingClassifier:
+    """HistGradientBoosting chạy trực tiếp trên đặc trưng SVD(96) float32 + 15 Social Features."""
+    return HistGradientBoostingClassifier(
+        max_iter=200,
+        learning_rate=0.07,
+        max_depth=6,
+        min_samples_leaf=20,
+        l2_regularization=0.2,
+        random_state=42,
     )
 
 
-def _build_rf_pipeline() -> Pipeline:
-    """Pipeline SVD (chỉ phần TF-IDF) + 15 Social Features nguyên bản + RandomForest."""
-    return Pipeline(
-        [
-            ("svd_soc", _SVDSocialFeatureExtractor(n_components=96, n_social_features=15, random_state=42)),
-            (
-                "rf",
-                RandomForestClassifier(
-                    n_estimators=150,
-                    max_depth=18,
-                    min_samples_leaf=3,
-                    class_weight="balanced_subsample",
-                    n_jobs=-1,
-                    random_state=42,
-                ),
-            ),
-        ]
+def _build_rf_pipeline(n_jobs: int = -1) -> _SmallBatchSafeRF:
+    """RandomForest chạy trực tiếp trên đặc trưng SVD(96) float32 + 15 Social Features."""
+    return _SmallBatchSafeRF(
+        n_estimators=150,
+        max_depth=18,
+        min_samples_leaf=3,
+        class_weight="balanced_subsample",
+        n_jobs=n_jobs,
+        small_batch_threshold=500,
+        random_state=42,
     )
 
 
 def _build_rbf_svm_pipeline(max_samples: int = 3500) -> _SubsampledClassifier:
-    """Pipeline SVD + Social Features + StandardScaler + Calibrated SVC(kernel='rbf')."""
+    """StandardScaler + Calibrated SVC(kernel='rbf') trên đặc trưng SVD(96) float32 + Social Features."""
     return _SubsampledClassifier(
         estimator=Pipeline(
             [
-                ("svd_soc", _SVDSocialFeatureExtractor(n_components=96, n_social_features=15, random_state=42)),
                 ("scaler", StandardScaler()),
                 (
                     "svc",
@@ -1487,21 +1753,40 @@ def _tune_classifier(
     X_val_sub: Any,
     y_val_sub: Sequence[str],
     default_params: dict[str, Any],
+    workers: int = 1,
 ) -> tuple[dict[str, Any], float]:
     """Tinh chỉnh siêu tham số trên validation split (tối ưu Macro-F1)."""
+    grid_list = list(grid)
     best_params = dict(default_params)
     best_f1 = -1.0
-    for params in grid:
+
+    def _eval_candidate(params: dict[str, Any]) -> tuple[dict[str, Any], float]:
         try:
             clf = factory(**params)
             clf.fit(X_tr_sub, y_tr_sub)
             preds = clf.predict(X_val_sub)
             score = float(f1_score(y_val_sub, preds, average="macro", zero_division=0))
-            if score > best_f1:
-                best_f1 = score
-                best_params = dict(params)
+            return dict(params), score
         except Exception:
-            continue
+            return dict(params), -1.0
+
+    results: list[tuple[dict[str, Any], float]] | None = None
+    if workers > 1 and len(grid_list) > 1:
+        try:
+            results = joblib.Parallel(
+                n_jobs=min(workers, len(grid_list)),
+                prefer="threads",
+            )(joblib.delayed(_eval_candidate)(params) for params in grid_list)
+        except Exception:
+            results = None
+
+    if results is None:
+        results = [_eval_candidate(params) for params in grid_list]
+
+    for params, score in results:
+        if score > best_f1:
+            best_f1 = score
+            best_params = dict(params)
     return best_params, round(max(0.0, best_f1), 4)
 
 
@@ -1512,6 +1797,7 @@ def _fit_oof_ensemble(
     classes: Sequence[str],
     val_scores: dict[str, float],
     meta_pool_names: Sequence[str] | None = None,
+    workers: int = 1,
 ) -> tuple[dict[str, Any], Any, str, dict[str, Any]]:
     """Huấn luyện toàn bộ mô hình cơ sở và chọn chiến lược Meta-Ensemble có OOF Macro-F1 cao nhất."""
     y_arr = np.asarray(list(y_train), dtype=object)
@@ -1523,23 +1809,66 @@ def _fit_oof_ensemble(
         pool_names = list(all_names)
     classes_list = list(classes)
 
+    def _fit_single_base(name: str) -> tuple[str, Any]:
+        clf = base_factories[name]()
+        clf.fit(X_train, y_arr)
+        return name, clf
+
+    def _fit_all_bases() -> dict[str, Any]:
+        if workers > 1 and len(base_factories) > 1:
+            try:
+                pairs = joblib.Parallel(
+                    n_jobs=min(workers, len(base_factories)),
+                    prefer="threads",
+                )(joblib.delayed(_fit_single_base)(name) for name in base_factories)
+                return dict(pairs)
+            except Exception:
+                pass
+        return {name: make_fn().fit(X_train, y_arr) for name, make_fn in base_factories.items()}
+
     fitted_bases: dict[str, Any] = {}
     if min_count >= 3 and len(y_arr) >= 30:
         n_splits = 3
         skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        folds = list(skf.split(np.zeros(len(y_arr)), y_arr))
         oof_blocks: dict[str, np.ndarray] = {
             name: np.zeros((len(y_arr), len(classes_list)), dtype=np.float64)
             for name in pool_names
         }
-        for tr_idx, va_idx in skf.split(np.zeros(len(y_arr)), y_arr):
-            X_f_tr, X_f_va = X_train[tr_idx], X_train[va_idx]
-            y_f_tr = y_arr[tr_idx]
-            for name in pool_names:
-                clf = base_factories[name]()
-                clf.fit(X_f_tr, y_f_tr)
-                oof_blocks[name][va_idx] = _OOFStackingEnsemble._extract_aligned_probs(
-                    clf, X_f_va, classes_list
+
+        def _run_oof_task(
+            tr_idx: np.ndarray, va_idx: np.ndarray, name: str
+        ) -> tuple[str, np.ndarray, np.ndarray]:
+            clf = base_factories[name]()
+            clf.fit(X_train[tr_idx], y_arr[tr_idx])
+            probs = _OOFStackingEnsemble._extract_aligned_probs(
+                clf, X_train[va_idx], classes_list
+            )
+            return name, va_idx, probs
+
+        oof_results: list[tuple[str, np.ndarray, np.ndarray]] | None = None
+        if workers > 1 and (len(folds) * len(pool_names)) > 1:
+            try:
+                oof_results = joblib.Parallel(
+                    n_jobs=min(workers, len(folds) * len(pool_names)),
+                    prefer="threads",
+                )(
+                    joblib.delayed(_run_oof_task)(tr_idx, va_idx, name)
+                    for tr_idx, va_idx in folds
+                    for name in pool_names
                 )
+            except Exception:
+                oof_results = None
+
+        if oof_results is None:
+            oof_results = [
+                _run_oof_task(tr_idx, va_idx, name)
+                for tr_idx, va_idx in folds
+                for name in pool_names
+            ]
+
+        for name, va_idx, probs in oof_results:
+            oof_blocks[name][va_idx] = probs
 
         oof_f1_by_model: dict[str, float] = {}
         cls_arr = np.asarray(classes_list, dtype=object)
@@ -1587,10 +1916,7 @@ def _fit_oof_ensemble(
         preds_c = cls_arr[np.argmax(prob_c, axis=1)]
         f1_c = float(f1_score(y_arr, preds_c, average="macro", zero_division=0))
 
-        for name, make_fn in base_factories.items():
-            clf = make_fn()
-            clf.fit(X_train, y_arr)
-            fitted_bases[name] = clf
+        fitted_bases = _fit_all_bases()
 
         candidates_f1 = {
             "oof_stacking_lr": round(best_stack_f1, 4),
@@ -1637,10 +1963,7 @@ def _fit_oof_ensemble(
             )
         return fitted_bases, ensemble, best_method, selection_details
 
-    for name, make_fn in base_factories.items():
-        clf = make_fn()
-        clf.fit(X_train, y_arr)
-        fitted_bases[name] = clf
+    fitted_bases = _fit_all_bases()
 
     ensemble_ws = _WeightedSoftVoteEnsemble(
         base_model_names=pool_names,
@@ -1652,56 +1975,96 @@ def _fit_oof_ensemble(
 
 
 class _LanguageMLBundle:
-    """Bộ mô hình ML cổ điển nâng cao v3 cho một ngôn ngữ ('vi' hoặc 'en')."""
+    """Bộ mô hình ML cổ điển nâng cao v4 cho một ngôn ngữ ('vi' hoặc 'en')."""
 
     def __init__(self, language: str, cache_dir: Path) -> None:
         self.language = language
         self.cache_dir = cache_dir
         self.polarity_vectorizer: FeatureUnion | None = None
         self.polarity_models: dict[str, Any] = {}
+        self.polarity_shared_svd: _SharedSVDSocialTransformer | None = None
+        self.polarity_core_loaded: bool = False
+        self.polarity_extended_loaded: bool = False
         self.emotion_vectorizer: FeatureUnion | None = None
         self.emotion_models: dict[str, Any] = {}
+        self.emotion_loaded: bool = False
         self.benchmark_metrics: dict[str, Any] = {}
         self.last_polarity_timings: dict[str, float] = {}
         self.last_emotion_timings: dict[str, float] = {}
 
-    def _cache_paths(self) -> tuple[Path, Path, Path]:
+    def _cache_paths(self) -> tuple[Path, Path, Path, Path]:
         return (
-            self.cache_dir / "polarity_models.joblib",
+            self.cache_dir / "polarity_core.joblib",
+            self.cache_dir / "polarity_extended.joblib",
             self.cache_dir / "emotion_ml_model.joblib",
             self.cache_dir / "benchmark_metrics.json",
         )
 
-    def load_or_train(self, force_retrain: bool = False, tune: bool = True) -> dict[str, Any]:
-        pol_path, emo_path, bench_path = self._cache_paths()
+    @staticmethod
+    def _format_prob_predictions(
+        probs_mat: np.ndarray,
+        classes: Sequence[str],
+        target_labels: Sequence[str],
+        include_vi: bool = False,
+    ) -> list[dict[str, Any]]:
+        preds: list[dict[str, Any]] = []
+        for row in probs_mat:
+            score_map = {lbl: 0.0 for lbl in target_labels}
+            for cls_name, p in zip(classes, row):
+                if cls_name in score_map:
+                    score_map[cls_name] = round(float(p), 4)
+            best_lbl = max(score_map, key=score_map.get)  # type: ignore[arg-type]
+            item: dict[str, Any] = {
+                "label": best_lbl,
+                "confidence": score_map[best_lbl],
+                "scores": score_map,
+            }
+            if include_vi:
+                item["label_vi"] = EMOTION_VI_MAP.get(best_lbl, best_lbl)
+            preds.append(item)
+        return preds
+
+    def load_or_train(
+        self,
+        force_retrain: bool = False,
+        tune: bool = True,
+        full_models: bool = False,
+    ) -> dict[str, Any]:
+        core_path, ext_path, emo_path, bench_path = self._cache_paths()
 
         if (
             not force_retrain
-            and pol_path.is_file()
+            and core_path.is_file()
+            and ext_path.is_file()
             and emo_path.is_file()
             and bench_path.is_file()
         ):
             try:
-                pol_bundle = joblib.load(pol_path)
-                emo_bundle = joblib.load(emo_path)
                 bench = json.loads(bench_path.read_text(encoding="utf-8"))
+                core_bundle = joblib.load(core_path)
                 if (
-                    pol_bundle.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION
-                    and emo_bundle.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION
+                    core_bundle.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION
                     and bench.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION
                 ):
-                    self.polarity_vectorizer = pol_bundle["vectorizer"]
-                    self.polarity_models = pol_bundle["models"]
-                    self.emotion_vectorizer = emo_bundle["vectorizer"]
-                    self.emotion_models = emo_bundle["models"]
+                    self.polarity_vectorizer = core_bundle["vectorizer"]
+                    self.polarity_models = dict(core_bundle["models"])
+                    self.polarity_core_loaded = True
+                    self.polarity_shared_svd = None
+                    self.polarity_extended_loaded = False
+                    self.emotion_vectorizer = None
+                    self.emotion_models = {}
+                    self.emotion_loaded = False
                     self.benchmark_metrics = bench
+                    if full_models:
+                        self._ensure_extended_polarity_loaded()
                     return self.benchmark_metrics
             except Exception as exc:
-                print(f"[Cảnh báo] Không nạp được cache ML ({self.language}): {exc}")
+                print(f"[Cảnh báo] Không nạp được cache ML v4 ({self.language}): {exc}")
 
+        workers = _resolve_training_workers()
         print(
-            f"[Classical ML v3 - {self.language.upper()}] Đang nạp dữ liệu & huấn luyện "
-            "5 họ ML (NB/CNB, LR/Ridge/SGD, LinearSVC/NBSVM/RBF-SVM, RF/HistGB + Smart Ensemble)..."
+            f"[Classical ML v4 - {self.language.upper()}] Đang nạp dữ liệu & huấn luyện "
+            f"bộ mô hình ML cổ điển (Generative, Linear, Margin/SVM, Tree-based + Smart Ensemble | workers={workers})..."
         )
         if self.language == "en":
             (
@@ -1724,31 +2087,31 @@ class _LanguageMLBundle:
                 pol_train_texts.extend([t for t, _ in _FALLBACK_EN_POLARITY_DATA] * 4)
                 pol_train_labels.extend([l for _, l in _FALLBACK_EN_POLARITY_DATA] * 4)
 
-            emo_train_texts.extend([t for t, _ in _SUPPLEMENT_EN_EMOTION_DATA] * 10)
-            emo_train_labels.extend([l for _, l in _SUPPLEMENT_EN_EMOTION_DATA] * 10)
+            emo_train_texts.extend([t for t, _ in _SUPPLEMENT_EN_EMOTION_TRAIN] * 10)
+            emo_train_labels.extend([l for _, l in _SUPPLEMENT_EN_EMOTION_TRAIN] * 10)
             if not emo_test_texts:
-                emo_test_texts = [t for t, _ in _SUPPLEMENT_EN_EMOTION_DATA]
-                emo_test_labels = [l for _, l in _SUPPLEMENT_EN_EMOTION_DATA]
+                emo_test_texts = [t for t, _ in _SUPPLEMENT_EN_EMOTION_TEST]
+                emo_test_labels = [l for _, l in _SUPPLEMENT_EN_EMOTION_TEST]
             else:
                 extra_eval = [
                     (t, l)
-                    for t, l in _SUPPLEMENT_EN_EMOTION_DATA
+                    for t, l in _SUPPLEMENT_EN_EMOTION_TEST
                     if l in {"Disgust", "Other"}
                 ]
                 emo_test_texts.extend([t for t, _ in extra_eval])
                 emo_test_labels.extend([l for _, l in extra_eval])
 
             pol_train_texts, pol_train_labels = _normalize_corpus_texts(
-                pol_train_texts, pol_train_labels, language="en", segment_vi=False
+                pol_train_texts, pol_train_labels, language="en", segment_vi=False, workers=workers
             )
             pol_test_texts, pol_test_labels = _normalize_corpus_texts(
-                pol_test_texts, pol_test_labels, language="en", segment_vi=False
+                pol_test_texts, pol_test_labels, language="en", segment_vi=False, workers=workers
             )
             emo_train_texts, emo_train_labels = _normalize_corpus_texts(
-                emo_train_texts, emo_train_labels, language="en", segment_vi=False
+                emo_train_texts, emo_train_labels, language="en", segment_vi=False, workers=workers
             )
             emo_test_texts, emo_test_labels = _normalize_corpus_texts(
-                emo_test_texts, emo_test_labels, language="en", segment_vi=False
+                emo_test_texts, emo_test_labels, language="en", segment_vi=False, workers=workers
             )
         else:
             (
@@ -1775,16 +2138,16 @@ class _LanguageMLBundle:
                 emo_test_labels = [l for _, l in _FALLBACK_VI_EMOTION_DATA]
 
             pol_train_texts, pol_train_labels = _normalize_corpus_texts(
-                pol_train_texts, pol_train_labels, language="vi", segment_vi=True
+                pol_train_texts, pol_train_labels, language="vi", segment_vi=True, workers=workers
             )
             pol_test_texts, pol_test_labels = _normalize_corpus_texts(
-                pol_test_texts, pol_test_labels, language="vi", segment_vi=True
+                pol_test_texts, pol_test_labels, language="vi", segment_vi=True, workers=workers
             )
             emo_train_texts, emo_train_labels = _normalize_corpus_texts(
-                emo_train_texts, emo_train_labels, language="vi", segment_vi=True
+                emo_train_texts, emo_train_labels, language="vi", segment_vi=True, workers=workers
             )
             emo_test_texts, emo_test_labels = _normalize_corpus_texts(
-                emo_test_texts, emo_test_labels, language="vi", segment_vi=True
+                emo_test_texts, emo_test_labels, language="vi", segment_vi=True, workers=workers
             )
 
         # --- PHA A: POLARITY MODELS ---
@@ -1824,6 +2187,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"alpha": 0.5},
+                workers=workers,
             )
             pol_tuned_params["tfidf_cnb"], pol_val_scores["tfidf_cnb"] = _tune_classifier(
                 lambda **kw: ComplementNB(norm=False, **kw),
@@ -1833,6 +2197,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"alpha": 0.5},
+                workers=workers,
             )
             pol_tuned_params["tfidf_cnb"]["norm"] = False
             pol_tuned_params["tfidf_lr"], pol_val_scores["tfidf_lr"] = _tune_classifier(
@@ -1847,6 +2212,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"C": 1.0, "class_weight": None},
+                workers=workers,
             )
             pol_tuned_params["tfidf_ridge"], pol_val_scores["tfidf_ridge"] = _tune_classifier(
                 lambda **kw: RidgeClassifier(random_state=42, **kw),
@@ -1860,6 +2226,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"alpha": 1.0, "class_weight": None},
+                workers=workers,
             )
             pol_tuned_params["tfidf_sgd"], pol_val_scores["tfidf_sgd"] = _tune_classifier(
                 lambda **kw: SGDClassifier(max_iter=1500, tol=1e-4, random_state=42, **kw),
@@ -1874,6 +2241,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"loss": "log_loss", "alpha": 5e-5, "class_weight": None},
+                workers=workers,
             )
             pol_tuned_params["tfidf_svm"], pol_val_scores["tfidf_svm"] = _tune_classifier(
                 lambda **kw: LinearSVC(max_iter=3000, random_state=42, **kw),
@@ -1887,6 +2255,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"C": 0.5, "class_weight": None},
+                workers=workers,
             )
             pol_tuned_params["tfidf_nbsvm"], pol_val_scores["tfidf_nbsvm"] = _tune_classifier(
                 lambda **kw: _NBSVMClassifier(cv=2, random_state=42, **kw),
@@ -1899,6 +2268,7 @@ class _LanguageMLBundle:
                 X_va_sub,
                 y_va_sub,
                 {"C": 0.5, "class_weight": None},
+                workers=workers,
             )
 
         nb_p = dict(pol_tuned_params["tfidf_nb"])
@@ -1909,7 +2279,7 @@ class _LanguageMLBundle:
         svm_p = dict(pol_tuned_params["tfidf_svm"])
         nbsvm_p = dict(pol_tuned_params["tfidf_nbsvm"])
 
-        pol_factories: dict[str, Any] = {
+        pol_sparse_factories: dict[str, Any] = {
             "tfidf_nb": lambda: MultinomialNB(**nb_p),
             "tfidf_cnb": lambda: ComplementNB(**cnb_p),
             "tfidf_lr": lambda: LogisticRegression(max_iter=1500, random_state=42, **lr_p),
@@ -1927,33 +2297,53 @@ class _LanguageMLBundle:
                 method="sigmoid",
             ),
             "tfidf_nbsvm": lambda: _NBSVMClassifier(cv=2, random_state=42, **nbsvm_p),
-            "tfidf_rbf_svm": lambda: _build_rbf_svm_pipeline(max_samples=3500),
-            "tfidf_rf": _build_rf_pipeline,
-            "tfidf_tree": _build_tree_pipeline,
         }
 
         pol_meta_pool = (
-            "tfidf_nb",
-            "tfidf_cnb",
             "tfidf_lr",
             "tfidf_ridge",
             "tfidf_sgd",
             "tfidf_svm",
             "tfidf_nbsvm",
         )
-        fitted_pol, pol_ensemble, pol_ens_method, pol_sel_details = _fit_oof_ensemble(
-            base_factories=pol_factories,
+        fitted_sparse_pol, pol_ensemble, pol_ens_method, pol_sel_details = _fit_oof_ensemble(
+            base_factories=pol_sparse_factories,
             X_train=X_train,
             y_train=pol_train_labels,
             classes=POLARITY_LABELS,
             val_scores=pol_val_scores,
             meta_pool_names=pol_meta_pool,
+            workers=workers,
         )
-        self.polarity_models = {**fitted_pol, "ml_ensemble": pol_ensemble}
+
+        # Fit 1 TruncatedSVD(96) float32 dùng chung cho RBF-SVM, RandomForest và HistGB
+        self.polarity_shared_svd = _SharedSVDSocialTransformer(
+            n_components=96,
+            n_social_features=15,
+            random_state=42,
+            dtype=np.float32,
+        )
+        X_svd_train = self.polarity_shared_svd.fit_transform(X_train)
+        X_svd_test = self.polarity_shared_svd.transform(X_test)
+
+        fitted_svd_pol: dict[str, Any] = {
+            "tfidf_rbf_svm": _build_rbf_svm_pipeline(max_samples=3500).fit(
+                X_svd_train, pol_train_labels
+            ),
+            "tfidf_rf": _build_rf_pipeline(n_jobs=-1).fit(X_svd_train, pol_train_labels),
+            "tfidf_tree": _build_tree_pipeline().fit(X_svd_train, pol_train_labels),
+        }
+
+        self.polarity_models = {
+            **fitted_sparse_pol,
+            **fitted_svd_pol,
+            "ml_ensemble": pol_ensemble,
+        }
 
         pol_bench: dict[str, dict[str, Any]] = {}
         for name, clf in self.polarity_models.items():
-            preds = [str(p) for p in clf.predict(X_test)]
+            eval_X = X_svd_test if name in SVD_POLARITY_MODEL_KEYS else X_test
+            preds = [str(p) for p in clf.predict(eval_X)]
             metrics = _evaluate_predictions(pol_test_labels, preds, POLARITY_LABELS)
             if name in pol_tuned_params:
                 metrics["best_params"] = pol_tuned_params[name]
@@ -2010,6 +2400,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"alpha": 0.5},
+                workers=workers,
             )
             emo_tuned_params["emo_cnb"]["norm"] = False
             emo_tuned_params["emo_lr"], emo_val_scores["emo_lr"] = _tune_classifier(
@@ -2024,6 +2415,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"C": 2.0, "class_weight": None},
+                workers=workers,
             )
             emo_tuned_params["emo_ridge"], emo_val_scores["emo_ridge"] = _tune_classifier(
                 lambda **kw: RidgeClassifier(random_state=42, **kw),
@@ -2037,6 +2429,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"alpha": 1.0, "class_weight": None},
+                workers=workers,
             )
             emo_tuned_params["emo_svm"], emo_val_scores["emo_svm"] = _tune_classifier(
                 lambda **kw: LinearSVC(max_iter=3000, random_state=42, **kw),
@@ -2050,6 +2443,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"C": 0.5, "class_weight": None},
+                workers=workers,
             )
             emo_tuned_params["emo_nbsvm"], emo_val_scores["emo_nbsvm"] = _tune_classifier(
                 lambda **kw: _NBSVMClassifier(cv=2, random_state=42, **kw),
@@ -2062,6 +2456,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"C": 0.5, "class_weight": None},
+                workers=workers,
             )
             emo_tuned_params["emo_sgd"], emo_val_scores["emo_sgd"] = _tune_classifier(
                 lambda **kw: SGDClassifier(max_iter=1500, tol=1e-4, random_state=42, **kw),
@@ -2076,6 +2471,7 @@ class _LanguageMLBundle:
                 Xe_va_sub,
                 ye_va_sub,
                 {"loss": "log_loss", "alpha": 5e-5, "class_weight": None},
+                workers=workers,
             )
 
         ecnb_p = {**emo_tuned_params["emo_cnb"], "norm": False}
@@ -2110,6 +2506,7 @@ class _LanguageMLBundle:
             y_train=e_train_y,
             classes=EMOTION_LABELS,
             val_scores=emo_val_scores,
+            workers=workers,
         )
         self.emotion_models = {**fitted_emo, "emo_ensemble": emo_ensemble}
 
@@ -2128,6 +2525,7 @@ class _LanguageMLBundle:
                 "word_tfidf(1-3)",
                 "char_wb_tfidf(3-5)",
                 "social_lexicon_features(15)",
+                "shared_svd(96, float32)",
             ],
             "polarity_train_size": len(pol_train_texts),
             "polarity_test_size": len(pol_test_texts),
@@ -2149,46 +2547,113 @@ class _LanguageMLBundle:
             },
         }
 
+        core_models = {
+            k: self.polarity_models[k]
+            for k in CORE_POLARITY_MODEL_KEYS
+            if k in self.polarity_models
+        }
+        ext_models = {
+            k: self.polarity_models[k]
+            for k in EXTENDED_POLARITY_MODEL_KEYS
+            if k in self.polarity_models
+        }
+
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(
+        _atomic_joblib_dump(
             {
                 "schema_version": ML_BUNDLE_SCHEMA_VERSION,
                 "vectorizer": self.polarity_vectorizer,
-                "models": self.polarity_models,
+                "models": core_models,
             },
-            pol_path,
-            compress=3,
+            core_path,
+            compress=1,
         )
-        joblib.dump(
+        _atomic_joblib_dump(
+            {
+                "schema_version": ML_BUNDLE_SCHEMA_VERSION,
+                "shared_svd": self.polarity_shared_svd,
+                "models": ext_models,
+            },
+            ext_path,
+            compress=1,
+        )
+        _atomic_joblib_dump(
             {
                 "schema_version": ML_BUNDLE_SCHEMA_VERSION,
                 "vectorizer": self.emotion_vectorizer,
                 "models": self.emotion_models,
             },
             emo_path,
-            compress=3,
+            compress=1,
         )
-        bench_path.write_text(
+        _atomic_write_text(
             json.dumps(self.benchmark_metrics, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+            bench_path,
         )
+
+        self.polarity_core_loaded = True
+        self.polarity_extended_loaded = True
+        self.emotion_loaded = True
         return self.benchmark_metrics
 
-    def ensure_loaded(self) -> None:
+    def _ensure_extended_polarity_loaded(self) -> None:
+        if not self.polarity_core_loaded or self.polarity_vectorizer is None:
+            self.load_or_train(force_retrain=False, full_models=False)
+        if self.polarity_extended_loaded:
+            return
+        _, ext_path, _, _ = self._cache_paths()
+        if ext_path.is_file():
+            try:
+                ext_bundle = joblib.load(ext_path)
+                if ext_bundle.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION:
+                    self.polarity_shared_svd = ext_bundle.get("shared_svd")
+                    self.polarity_models.update(ext_bundle["models"])
+                    self.polarity_extended_loaded = True
+                    return
+            except Exception as exc:
+                print(
+                    f"[Cảnh báo] Không nạp được polarity_extended.joblib ({self.language}): {exc}"
+                )
+        self.load_or_train(force_retrain=True, full_models=True)
+
+    def _ensure_emotion_loaded(self) -> None:
         if (
-            self.polarity_vectorizer is None
-            or not self.polarity_models
-            or self.emotion_vectorizer is None
-            or not self.emotion_models
+            self.emotion_loaded
+            and self.emotion_vectorizer is not None
+            and self.emotion_models
         ):
-            self.load_or_train(force_retrain=False)
+            return
+        _, _, emo_path, _ = self._cache_paths()
+        if emo_path.is_file():
+            try:
+                emo_bundle = joblib.load(emo_path)
+                if emo_bundle.get("schema_version") == ML_BUNDLE_SCHEMA_VERSION:
+                    self.emotion_vectorizer = emo_bundle["vectorizer"]
+                    self.emotion_models = dict(emo_bundle["models"])
+                    self.emotion_loaded = True
+                    return
+            except Exception as exc:
+                print(
+                    f"[Cảnh báo] Không nạp được emotion_ml_model.joblib ({self.language}): {exc}"
+                )
+        self.load_or_train(force_retrain=True, full_models=False)
+
+    def ensure_loaded(self, full_models: bool = False) -> None:
+        if (
+            not self.polarity_core_loaded
+            or self.polarity_vectorizer is None
+            or not self.polarity_models
+        ):
+            self.load_or_train(force_retrain=False, full_models=full_models)
+        elif full_models and not self.polarity_extended_loaded:
+            self._ensure_extended_polarity_loaded()
 
     def predict_polarity_all(
         self,
         texts: Sequence[str],
         full_models: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
-        self.ensure_loaded()
+        self.ensure_loaded(full_models=full_models)
         assert self.polarity_vectorizer is not None
         self.last_polarity_timings = {}
         if not texts:
@@ -2210,22 +2675,25 @@ class _LanguageMLBundle:
             needed = (set(CORE_POLARITY_MODEL_KEYS) - {"ml_ensemble"}) | ens_deps
             base_names = [k for k in all_base_names if k in needed]
 
+        X_svd: np.ndarray | None = None
+        if (
+            full_models
+            and self.polarity_shared_svd is not None
+            and any(name in SVD_POLARITY_MODEL_KEYS for name in base_names)
+        ):
+            t_svd0 = time.perf_counter()
+            X_svd = self.polarity_shared_svd.transform(X)
+            self.last_polarity_timings["_shared_svd"] = round(time.perf_counter() - t_svd0, 4)
+
         for name in base_names:
             t_m0 = time.perf_counter()
             clf = self.polarity_models[name]
-            probs_mat = clf.predict_proba(X)
+            model_X = X_svd if (name in SVD_POLARITY_MODEL_KEYS and X_svd is not None) else X
+            probs_mat = clf.predict_proba(model_X)
             classes = [str(c) for c in clf.classes_]
-            preds: list[dict[str, Any]] = []
-            for row in probs_mat:
-                score_map = {"POS": 0.0, "NEG": 0.0, "NEU": 0.0}
-                for cls_name, p in zip(classes, row):
-                    if cls_name in score_map:
-                        score_map[cls_name] = round(float(p), 4)
-                best_lbl = max(score_map, key=score_map.get)  # type: ignore[arg-type]
-                preds.append(
-                    {"label": best_lbl, "confidence": score_map[best_lbl], "scores": score_map}
-                )
-            outputs[name] = preds
+            outputs[name] = self._format_prob_predictions(
+                probs_mat, classes, POLARITY_LABELS, include_vi=False
+            )
             self.last_polarity_timings[name] = round(time.perf_counter() - t_m0, 4)
 
         if ens is not None:
@@ -2237,28 +2705,27 @@ class _LanguageMLBundle:
             else:
                 probs_mat = ens.predict_proba(X)
             classes = [str(c) for c in ens.classes_]
-            ens_preds: list[dict[str, Any]] = []
-            for row in probs_mat:
-                score_map = {"POS": 0.0, "NEG": 0.0, "NEU": 0.0}
-                for cls_name, p in zip(classes, row):
-                    if cls_name in score_map:
-                        score_map[cls_name] = round(float(p), 4)
-                best_lbl = max(score_map, key=score_map.get)  # type: ignore[arg-type]
-                ens_preds.append(
-                    {"label": best_lbl, "confidence": score_map[best_lbl], "scores": score_map}
-                )
-            outputs["ml_ensemble"] = ens_preds
+            outputs["ml_ensemble"] = self._format_prob_predictions(
+                probs_mat, classes, POLARITY_LABELS, include_vi=False
+            )
             self.last_polarity_timings["ml_ensemble"] = round(time.perf_counter() - t_ens0, 4)
 
         self.last_polarity_timings["_vectorizer"] = round(vec_sec, 4)
         return outputs
+
+    def predict_polarity_batch(
+        self,
+        texts: Sequence[str],
+        full_models: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return self.predict_polarity_all(texts, full_models=full_models)
 
     def predict_emotion_all(
         self,
         texts: Sequence[str],
         full_models: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
-        self.ensure_loaded()
+        self._ensure_emotion_loaded()
         assert self.emotion_vectorizer is not None
         self.last_emotion_timings = {}
         if not texts:
@@ -2285,22 +2752,9 @@ class _LanguageMLBundle:
             clf = self.emotion_models[name]
             probs_mat = clf.predict_proba(X)
             classes = [str(c) for c in clf.classes_]
-            preds: list[dict[str, Any]] = []
-            for row in probs_mat:
-                score_map = {lbl: 0.0 for lbl in EMOTION_LABELS}
-                for cls_name, p in zip(classes, row):
-                    if cls_name in score_map:
-                        score_map[cls_name] = round(float(p), 4)
-                best_lbl = max(score_map, key=score_map.get)  # type: ignore[arg-type]
-                preds.append(
-                    {
-                        "label": best_lbl,
-                        "label_vi": EMOTION_VI_MAP.get(best_lbl, best_lbl),
-                        "confidence": score_map[best_lbl],
-                        "scores": score_map,
-                    }
-                )
-            outputs[name] = preds
+            outputs[name] = self._format_prob_predictions(
+                probs_mat, classes, EMOTION_LABELS, include_vi=True
+            )
             self.last_emotion_timings[name] = round(time.perf_counter() - t_m0, 4)
 
         if ens is not None:
@@ -2312,26 +2766,20 @@ class _LanguageMLBundle:
             else:
                 probs_mat = ens.predict_proba(X)
             classes = [str(c) for c in ens.classes_]
-            ens_preds: list[dict[str, Any]] = []
-            for row in probs_mat:
-                score_map = {lbl: 0.0 for lbl in EMOTION_LABELS}
-                for cls_name, p in zip(classes, row):
-                    if cls_name in score_map:
-                        score_map[cls_name] = round(float(p), 4)
-                best_lbl = max(score_map, key=score_map.get)  # type: ignore[arg-type]
-                ens_preds.append(
-                    {
-                        "label": best_lbl,
-                        "label_vi": EMOTION_VI_MAP.get(best_lbl, best_lbl),
-                        "confidence": score_map[best_lbl],
-                        "scores": score_map,
-                    }
-                )
-            outputs["emo_ensemble"] = ens_preds
+            outputs["emo_ensemble"] = self._format_prob_predictions(
+                probs_mat, classes, EMOTION_LABELS, include_vi=True
+            )
             self.last_emotion_timings["emo_ensemble"] = round(time.perf_counter() - t_ens0, 4)
 
         self.last_emotion_timings["_vectorizer"] = round(vec_sec, 4)
         return outputs
+
+    def predict_emotion_batch(
+        self,
+        texts: Sequence[str],
+        full_models: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return self.predict_emotion_all(texts, full_models=full_models)
 
 
 class ClassicalMLSuite:
@@ -2352,15 +2800,20 @@ class ClassicalMLSuite:
         language: str = "vi",
         force_retrain: bool = False,
         tune: bool = True,
+        full_models: bool = False,
     ) -> dict[str, Any]:
         lang = "en" if language == "en" else "vi"
-        metrics = self.bundles[lang].load_or_train(force_retrain=force_retrain, tune=tune)
+        metrics = self.bundles[lang].load_or_train(
+            force_retrain=force_retrain,
+            tune=tune,
+            full_models=full_models,
+        )
         self.benchmark_metrics[lang] = metrics
         return metrics
 
-    def ensure_loaded(self, language: str = "vi") -> None:
+    def ensure_loaded(self, language: str = "vi", full_models: bool = False) -> None:
         lang = "en" if language == "en" else "vi"
-        self.bundles[lang].ensure_loaded()
+        self.bundles[lang].ensure_loaded(full_models=full_models)
         self.benchmark_metrics[lang] = self.bundles[lang].benchmark_metrics
 
     def predict_polarity_all(
@@ -2397,7 +2850,7 @@ class ClassicalMLSuite:
                 )
 
         if vi_idx:
-            self.ensure_loaded("vi")
+            self.ensure_loaded("vi", full_models=full_models)
             vi_res = self.bundles["vi"].predict_polarity_all(
                 [segmented_texts[i] for i in vi_idx],
                 full_models=full_models,
@@ -2405,7 +2858,7 @@ class ClassicalMLSuite:
             _merge_branch(vi_idx, vi_res, self.bundles["vi"].last_polarity_timings)
 
         if en_idx:
-            self.ensure_loaded("en")
+            self.ensure_loaded("en", full_models=full_models)
             en_res = self.bundles["en"].predict_polarity_all(
                 [segmented_texts[i] for i in en_idx],
                 full_models=full_models,
@@ -2418,6 +2871,18 @@ class ClassicalMLSuite:
             if all(item is not None for item in v):
                 out[k] = [item for item in v if item is not None]
         return out
+
+    def predict_polarity_batch(
+        self,
+        segmented_texts: Sequence[str],
+        languages: Sequence[str] | None = None,
+        full_models: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return self.predict_polarity_all(
+            segmented_texts,
+            languages=languages,
+            full_models=full_models,
+        )
 
     def predict_emotion_all(
         self,
@@ -2451,19 +2916,21 @@ class ClassicalMLSuite:
                 )
 
         if vi_idx:
-            self.ensure_loaded("vi")
             vi_res = self.bundles["vi"].predict_emotion_all(
                 [segmented_texts[i] for i in vi_idx],
                 full_models=full_models,
             )
+            if self.bundles["vi"].benchmark_metrics:
+                self.benchmark_metrics["vi"] = self.bundles["vi"].benchmark_metrics
             _merge_branch(vi_idx, vi_res, self.bundles["vi"].last_emotion_timings)
 
         if en_idx:
-            self.ensure_loaded("en")
             en_res = self.bundles["en"].predict_emotion_all(
                 [segmented_texts[i] for i in en_idx],
                 full_models=full_models,
             )
+            if self.bundles["en"].benchmark_metrics:
+                self.benchmark_metrics["en"] = self.bundles["en"].benchmark_metrics
             _merge_branch(en_idx, en_res, self.bundles["en"].last_emotion_timings)
 
         out: dict[str, list[dict[str, Any]]] = {}
@@ -2472,9 +2939,21 @@ class ClassicalMLSuite:
                 out[k] = [item for item in v if item is not None]
         return out
 
+    def predict_emotion_batch(
+        self,
+        segmented_texts: Sequence[str],
+        languages: Sequence[str] | None = None,
+        full_models: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return self.predict_emotion_all(
+            segmented_texts,
+            languages=languages,
+            full_models=full_models,
+        )
+
 
 def _print_benchmark_report(lang: str, metrics: dict[str, Any]) -> None:
-    print(f"\n=== BENCHMARK CLASSICAL ML v3 ({lang.upper()}) ===")
+    print(f"\n=== BENCHMARK CLASSICAL ML v4 ({lang.upper()}) ===")
     print(f"- Feature Pipeline: {' + '.join(metrics.get('feature_pipeline', []))}")
     print(
         f"- Polarity ({metrics.get('polarity_train_size')} train / {metrics.get('polarity_test_size')} test) "
@@ -2498,7 +2977,7 @@ def _print_benchmark_report(lang: str, metrics: dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Huấn luyện và benchmark bộ mô hình Classical ML v3 song ngữ (VI & EN)."
+        description="Huấn luyện và benchmark bộ mô hình Classical ML v4 song ngữ (VI & EN)."
     )
     parser.add_argument(
         "--lang",

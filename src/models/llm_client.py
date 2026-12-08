@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
 
 import requests
+from requests.adapters import HTTPAdapter
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "gemma4-e2b-opt"
@@ -173,6 +175,13 @@ class LLMClient:
         self.fallback_used: bool = False
         self.fallback_reason: str = ""
         self._resolved: bool = False
+        self._ready_checked: bool = False
+        self._last_ready_result: tuple[bool, str] = (False, "")
+        self._state_lock = threading.Lock()
+        self._init_thread_id = threading.get_ident()
+        self._thread_local = threading.local()
+        self._session = self._create_session()
+        self._thread_local.session = self._session
 
         self.ollama_url = (
             (ollama_url or "").strip()
@@ -207,6 +216,25 @@ class LLMClient:
         self.timeout = max(5, int(timeout))
         self.max_retries = max(0, int(max_retries))
 
+    @staticmethod
+    def _create_session() -> requests.Session:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
+
+    def _get_session(self) -> requests.Session:
+        """Trả về requests.Session riêng theo từng thread với connection pooling."""
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            if threading.get_ident() == self._init_thread_id and self._session is not None:
+                sess = self._session
+            else:
+                sess = self._create_session()
+            self._thread_local.session = sess
+        return sess
+
     def _candidate_gemini_models(self) -> list[str]:
         """Trả về danh sách model Gemini không trùng lặp, ưu tiên model cấu hình rồi đến fallback."""
         candidates: list[str] = []
@@ -226,7 +254,7 @@ class LLMClient:
     ) -> list[str]:
         """Lấy nhanh danh sách model Flash hỗ trợ generateContent trên API key (best-effort)."""
         try:
-            resp = requests.get(
+            resp = self._get_session().get(
                 f"{DEFAULT_GEMINI_API_BASE}/models",
                 headers={"x-goog-api-key": key},
                 timeout=timeout,
@@ -262,15 +290,20 @@ class LLMClient:
             return self._explicit_api_key
         return resolve_gemini_api_key(env_path=self.env_path)
 
-    def check_ready(self, timeout: float = 6.0) -> tuple[bool, str]:
+    def check_ready(self, timeout: float = 6.0, force: bool = False) -> tuple[bool, str]:
         """Tự động kiểm tra Local Ollama trước; nếu không sẵn sàng thì tự chuyển sang Google API."""
-        local_ok, local_reason = self._check_ollama_ready(timeout=min(timeout, 4.0))
+        if self._ready_checked and not force:
+            return self._last_ready_result
+
+        local_ok, local_reason = self._check_ollama_ready(timeout=min(timeout, 1.5))
         if local_ok:
             self.active_provider = "local"
             self.fallback_used = False
             self.fallback_reason = ""
             self._resolved = True
-            return (True, "OK")
+            self._last_ready_result = (True, "OK")
+            self._ready_checked = True
+            return self._last_ready_result
 
         google_ok, google_reason = self._check_gemini_ready(timeout=timeout)
         if google_ok:
@@ -278,21 +311,28 @@ class LLMClient:
             self.fallback_used = True
             self.fallback_reason = local_reason
             self._resolved = True
-            return (
+            self._last_ready_result = (
                 True,
                 f"Không kết nối được Local Ollama -> tự động chuyển sang {self.display_name}.",
             )
+            self._ready_checked = True
+            return self._last_ready_result
 
         self._resolved = False
-        return (
+        self._last_ready_result = (
             False,
             "Không kết nối được cả Local Ollama lẫn Google API. "
             f"[Local]: {local_reason} | [Google API]: {google_reason}",
         )
+        self._ready_checked = True
+        return self._last_ready_result
 
-    def _check_ollama_ready(self, timeout: float = 4.0) -> tuple[bool, str]:
+    def _check_ollama_ready(self, timeout: float = 1.5) -> tuple[bool, str]:
+        probe_timeout = min(float(timeout), 1.5)
         try:
-            resp = requests.get(f"{self.ollama_url}/api/tags", timeout=timeout)
+            resp = self._get_session().get(
+                f"{self.ollama_url}/api/tags", timeout=probe_timeout
+            )
             resp.raise_for_status()
             payload = resp.json()
         except Exception as exc:
@@ -339,7 +379,7 @@ class LLMClient:
         for idx, model_id in enumerate(candidates):
             url = f"{DEFAULT_GEMINI_API_BASE}/models/{model_id}"
             try:
-                resp = requests.get(
+                resp = self._get_session().get(
                     url,
                     headers={"x-goog-api-key": key},
                     timeout=timeout,
@@ -404,6 +444,11 @@ class LLMClient:
                     self.fallback_used = True
                     self.fallback_reason = str(exc)
                     self._resolved = True
+                    self._ready_checked = True
+                    self._last_ready_result = (
+                        True,
+                        f"Mất kết nối Local Ollama -> tự động chuyển sang {self.display_name}.",
+                    )
                     print(
                         f"[Auto AI] Mất kết nối Local Ollama -> tự động chuyển sang {self.display_name}."
                     )
@@ -434,7 +479,7 @@ class LLMClient:
         }
 
         try:
-            resp = requests.post(
+            resp = self._get_session().post(
                 f"{self.ollama_url}/api/chat",
                 json=payload,
                 timeout=self.timeout,
@@ -549,7 +594,7 @@ class LLMClient:
 
             for attempt in range(max_model_retries + 1):
                 try:
-                    resp = requests.post(
+                    resp = self._get_session().post(
                         url,
                         headers=headers,
                         json=payload,
@@ -593,7 +638,8 @@ class LLMClient:
 
             if resp is not None and resp.status_code == 200:
                 if selected_model_id != initial_model_id:
-                    self.gemini_model = selected_model_id
+                    with self._state_lock:
+                        self.gemini_model = selected_model_id
                 break
 
             if can_fallback:
@@ -641,7 +687,7 @@ class LLMClient:
         if self.active_provider != "local":
             return
         try:
-            requests.post(
+            self._get_session().post(
                 f"{self.ollama_url}/api/chat",
                 json={"model": self.ollama_model, "keep_alive": 0},
                 timeout=15,

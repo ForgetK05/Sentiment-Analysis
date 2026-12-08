@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -123,6 +124,8 @@ def _clean_id(val: Any) -> str:
     if val is None:
         return ""
     s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
     if not s or s == "0" or s.lower() == "nan":
         return ""
     return s
@@ -294,54 +297,140 @@ def _cleanup_empty_dir(path: Path) -> None:
         pass
 
 
+def _browser_channel_candidates(preferred: str | None) -> list[str | None]:
+    """Xây dựng chuỗi fallback trình duyệt đa nền tảng: msedge -> chrome -> chromium mặc định."""
+    norm = preferred.strip().lower() if isinstance(preferred, str) and preferred.strip() else None
+    if norm == "chromium":
+        norm = None
+    raw_order: list[str | None] = [norm, "msedge", "chrome", None] if norm else [None, "msedge", "chrome"]
+    deduped: list[str | None] = []
+    for ch in raw_order:
+        if ch not in deduped:
+            deduped.append(ch)
+    return deduped
+
+
+def _browser_display_label(channel: str | None) -> str:
+    if channel == "msedge":
+        return "Microsoft Edge"
+    if channel == "chrome":
+        return "Google Chrome"
+    if channel is None:
+        return "Playwright Chromium"
+    return str(channel)
+
+
 def _open_persistent_browser_context(
     playwright_obj: Any,
     browser_channel: str | None = "msedge",
     headless: bool = False,
     user_data_dir: str | Path | None = DEFAULT_BROWSER_PROFILE_DIR,
 ) -> tuple[Any, Any, bool]:
-    """Mở context trình duyệt có lưu phiên đăng nhập/cookies (Persistent Context) với fallback an toàn."""
+    """Mở context trình duyệt với chuỗi fallback msedge -> chrome -> chromium mặc định của Playwright."""
     launch_args = [
         "--disable-blink-features=AutomationControlled",
         "--disable-notifications",
         "--mute-audio",
     ]
     ignore_args = ["--enable-automation", "--no-sandbox"]
-
-    if user_data_dir is not None and str(user_data_dir).strip() != "":
-        profile_path = Path(user_data_dir)
+    use_persistent_dir = user_data_dir is not None and str(user_data_dir).strip() != ""
+    profile_path = Path(user_data_dir) if use_persistent_dir else None
+    if profile_path is not None:
         profile_path.mkdir(parents=True, exist_ok=True)
+
+    candidates = _browser_channel_candidates(browser_channel)
+    last_exc: Exception | None = None
+
+    for ch in candidates:
+        label = _browser_display_label(ch)
+        if profile_path is not None:
+            try:
+                kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile_path),
+                    "headless": headless,
+                    "viewport": {"width": 1280, "height": 860},
+                    "locale": "vi-VN",
+                    "args": launch_args,
+                    "ignore_default_args": ignore_args,
+                }
+                if ch:
+                    kwargs["channel"] = ch
+                context = playwright_obj.chromium.launch_persistent_context(**kwargs)
+                page = context.pages[0] if context.pages else context.new_page()
+                print(f"[Trình duyệt] Đã khởi chạy {label} (lưu phiên đăng nhập).")
+                return context, page, True
+            except Exception as exc:
+                last_exc = exc
+                print(
+                    f"[Cảnh báo] Không mở được {label} với Persistent Profile ({exc}), "
+                    "thử phiên tạm thời hoặc trình duyệt dự phòng..."
+                )
+
         try:
-            kwargs: dict[str, Any] = {
-                "user_data_dir": str(profile_path),
+            browser_kwargs: dict[str, Any] = {
                 "headless": headless,
-                "viewport": {"width": 1280, "height": 860},
-                "locale": "vi-VN",
                 "args": launch_args,
                 "ignore_default_args": ignore_args,
             }
-            if browser_channel:
-                kwargs["channel"] = browser_channel
-            context = playwright_obj.chromium.launch_persistent_context(**kwargs)
-            page = context.pages[0] if context.pages else context.new_page()
-            return context, page, True
+            if ch:
+                browser_kwargs["channel"] = ch
+            browser = playwright_obj.chromium.launch(**browser_kwargs)
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 860},
+                locale="vi-VN",
+            )
+            page = context.new_page()
+            print(f"[Trình duyệt] Đã khởi chạy {label} (phiên tạm thời).")
+            return context, page, False
         except Exception as exc:
-            print(f"[Cảnh báo] Không mở được Persistent Profile ({exc}), chuyển sang phiên tạm thời...")
+            last_exc = exc
+            print(f"[Cảnh báo] Không khởi chạy được {label} ({exc}), chuyển sang lựa chọn tiếp theo...")
 
-    browser_kwargs: dict[str, Any] = {
-        "headless": headless,
-        "args": launch_args,
-        "ignore_default_args": ignore_args,
-    }
-    if browser_channel:
-        browser_kwargs["channel"] = browser_channel
-    browser = playwright_obj.chromium.launch(**browser_kwargs)
-    context = browser.new_context(
-        viewport={"width": 1280, "height": 860},
-        locale="vi-VN",
+    raise RuntimeError(
+        f"Không thể khởi chạy bất kỳ trình duyệt nào trong chuỗi {[_browser_display_label(c) for c in candidates]}: {last_exc}"
     )
-    page = context.new_page()
-    return context, page, False
+
+
+def _attach_fast_crawl_route(page: Any) -> None:
+    """Chặn tải media/font khi chỉ thu thập bình luận để tăng tốc và giảm RAM/CPU."""
+    def _handle_route(route: Any) -> None:
+        try:
+            if route.request.resource_type in {"media", "font"}:
+                route.abort()
+                return
+        except Exception:
+            pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
+    page.route("**/*", _handle_route)
+
+
+def _wait_for_page_ready(
+    page: Any,
+    collected: dict[str, dict[str, Any]],
+    captured_structs: list[dict[str, Any]] | None = None,
+    max_wait_sec: float = 2.5,
+) -> None:
+    """Chờ có điều kiện và thoát sớm ngay khi API hoặc DOM TikTok sẵn sàng (tối đa max_wait_sec)."""
+    deadline = time.monotonic() + max_wait_sec
+    while time.monotonic() < deadline:
+        if collected or (captured_structs is not None and len(captured_structs) > 0):
+            return
+        try:
+            ready = page.evaluate(
+                """() => Boolean(document.querySelector(
+                    'div[data-e2e="comment-level-1"], [class*="DivCommentItemContainer"], '
+                    '#captcha-verify-image, [data-e2e="modal-close-inner-button"], div[role="dialog"]'
+                ))"""
+            )
+            if ready:
+                return
+        except Exception:
+            pass
+        time.sleep(0.1)
 
 
 def _is_logged_in_tiktok(context: Any) -> bool:
@@ -515,24 +604,39 @@ def _download_slide_images(
     images_dir: Path,
     fetcher: Callable[[str], bytes | None],
     max_images: int | None = None,
+    max_workers: int = 4,
 ) -> list[str]:
-    """Tải toàn bộ slide (hỗ trợ nhiều CDN mirror cho mỗi slide) và lưu thành slide_01.jpg, ..."""
+    """Tải song song toàn bộ slide (hỗ trợ nhiều CDN mirror cho mỗi slide) và lưu thành slide_01.jpg, ..."""
     images_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: list[str] = []
     seen_hashes: set[str] = set()
     groups = list(image_url_groups) if max_images is None else list(image_url_groups)[:max_images]
+    if not groups:
+        _cleanup_empty_dir(images_dir)
+        return []
 
-    slide_num = 0
-    for url_group in groups:
+    def _fetch_group(url_group: Sequence[str]) -> bytes | None:
         for img_url in url_group:
             raw_bytes = fetcher(img_url)
-            if not raw_bytes:
-                continue
-            out_file = images_dir / f"slide_{slide_num + 1:02d}.jpg"
-            if _save_image_bytes_as_jpeg(raw_bytes, out_file, seen_hashes):
-                slide_num += 1
-                saved_paths.append(str(out_file))
-                break
+            if raw_bytes:
+                return raw_bytes
+        return None
+
+    workers = max(1, min(max_workers, len(groups)))
+    if workers == 1:
+        fetched_bytes = [_fetch_group(g) for g in groups]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            fetched_bytes = list(pool.map(_fetch_group, groups))
+
+    slide_num = 0
+    for raw_bytes in fetched_bytes:
+        if not raw_bytes:
+            continue
+        out_file = images_dir / f"slide_{slide_num + 1:02d}.jpg"
+        if _save_image_bytes_as_jpeg(raw_bytes, out_file, seen_hashes):
+            slide_num += 1
+            saved_paths.append(str(out_file))
 
     if not saved_paths:
         _cleanup_empty_dir(images_dir)
@@ -560,13 +664,18 @@ def _try_fetch_photo_post_http(
         if not parsed["image_url_groups"]:
             return None
 
+        thread_local = threading.local()
+        base_cookies = session.cookies.get_dict()
+
         def _fetch_bytes(img_url: str) -> bytes | None:
+            local_sess = getattr(thread_local, "sess", None)
+            if local_sess is None:
+                local_sess = requests.Session()
+                local_sess.headers.update({**_DEFAULT_BROWSER_HEADERS, "Referer": resolved_url})
+                local_sess.cookies.update(base_cookies)
+                thread_local.sess = local_sess
             try:
-                r = session.get(
-                    img_url,
-                    timeout=timeout,
-                    headers={"Referer": resolved_url},
-                )
+                r = local_sess.get(img_url, timeout=timeout)
                 if r.status_code == 200 and r.content:
                     return r.content
             except requests.RequestException:
@@ -741,24 +850,27 @@ def _expand_visible_replies(
                         '[class*="DivReplyContainer"] button',
                     ].join(', ');
 
-                    const rawEls = Array.from(document.querySelectorAll(selector));
+                    const rawEls = document.querySelectorAll(selector);
                     const matched = [];
                     for (const el of rawEls) {
                         const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
                         if (!text || text.length > 45) continue;
                         if (hideRe.test(text) || !viewRe.test(text)) continue;
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width <= 0 || rect.height <= 0) continue;
                         matched.push(el);
                     }
+                    if (!matched.length) return { found: false, threadId: '' };
 
-                    const innermost = matched.filter(
-                        (el) => !matched.some((other) => other !== el && el.contains(other))
-                    );
+                    const matchedSet = new Set(matched);
+                    for (const el of matched) {
+                        let p = el.parentElement;
+                        while (p && p !== document.body) {
+                            if (matchedSet.has(p)) matchedSet.delete(p);
+                            p = p.parentElement;
+                        }
+                    }
 
-                    for (const el of innermost) {
+                    for (const el of matched) {
+                        if (!matchedSet.has(el)) continue;
                         const container = el.closest('[class*="DivCommentObjectWrapper"], [class*="DivCommentItemContainer"]') || el.parentElement;
                         if (!container) continue;
                         const stalls = parseInt(container.dataset.agyReplyStalls || '0', 10);
@@ -767,6 +879,11 @@ def _expand_visible_replies(
                         if (maxClicks !== null && clicks >= maxClicks) continue;
                         const loaded = parseInt(container.dataset.agyRepliesLoaded || '0', 10);
                         if (maxPerComment !== null && loaded >= maxPerComment) continue;
+
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
 
                         if (!container.dataset.agyThreadId) {
                             window.__agyThreadSeq = (window.__agyThreadSeq || 0) + 1;
@@ -943,11 +1060,11 @@ def _scroll_and_collect_comments_on_page(
 
         if after_count == before_count:
             idle_scrolls += 1
-            if idle_scrolls >= 4:
-                print("Không tải thêm được bình luận mới sau 4 lần cuộn liên tiếp, dừng thu thập.")
+            if idle_scrolls >= 2:
+                print("Không tải thêm được bình luận mới sau 2 lần cuộn liên tiếp, dừng thu thập.")
                 if after_count <= 20:
                     print(
-                        "[Gợi ý] TikTok thường giới hạn chỉ hiện 10-20 bình luận đầu nếu chưa đăng nhập trên cửa sổ Edge đó."
+                        "[Gợi ý] TikTok thường giới hạn chỉ hiện 10-20 bình luận đầu nếu chưa đăng nhập trên cửa sổ trình duyệt đó."
                     )
                 break
         else:
@@ -995,7 +1112,8 @@ def _download_photo_post_playwright(
 
     def _run_sync() -> None:
         nonlocal resolved_url, saved_paths
-        with _windows_proactor_loop_context():
+        loop_ctx = _windows_proactor_loop_context() if sys.platform == "win32" else contextlib.nullcontext()
+        with loop_ctx:
             with sync_playwright() as p:
                 context, page, is_persistent = _open_persistent_browser_context(
                     p,
@@ -1046,7 +1164,12 @@ def _download_photo_post_playwright(
 
                     print(f"Đang mở trình duyệt tới bài viết Photo Mode: {url}")
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                    time.sleep(2.5)
+                    _wait_for_page_ready(
+                        page,
+                        collected=collected_comments,
+                        captured_structs=captured_item_structs,
+                        max_wait_sec=2.5,
+                    )
                     _dismiss_tiktok_login_modal(page)
                     resolved_url = page.url
 
@@ -1123,25 +1246,28 @@ def _download_photo_post_playwright(
                         except Exception:
                             pass
 
-                    def _fetch_bytes_with_context(img_url: str) -> bytes | None:
-                        try:
-                            api_resp = context.request.get(
-                                img_url,
-                                timeout=20000,
-                                headers={"Referer": resolved_url or "https://www.tiktok.com/"},
+                    try:
+                        context_cookies = {
+                            c["name"]: c["value"]
+                            for c in context.cookies("https://www.tiktok.com")
+                            if c.get("name") and c.get("value") is not None
+                        }
+                    except Exception:
+                        context_cookies = {}
+                    thread_local_img = threading.local()
+
+                    def _fetch_bytes_parallel(img_url: str) -> bytes | None:
+                        local_sess = getattr(thread_local_img, "sess", None)
+                        if local_sess is None:
+                            local_sess = requests.Session()
+                            local_sess.headers.update(
+                                {**_DEFAULT_BROWSER_HEADERS, "Referer": resolved_url or "https://www.tiktok.com/"}
                             )
-                            if api_resp.ok:
-                                body = api_resp.body()
-                                if body:
-                                    return body
-                        except Exception:
-                            pass
+                            if context_cookies:
+                                local_sess.cookies.update(context_cookies)
+                            thread_local_img.sess = local_sess
                         try:
-                            r = requests.get(
-                                img_url,
-                                timeout=20,
-                                headers={**_DEFAULT_BROWSER_HEADERS, "Referer": resolved_url or "https://www.tiktok.com/"},
-                            )
+                            r = local_sess.get(img_url, timeout=20)
                             if r.status_code == 200 and r.content:
                                 return r.content
                         except requests.RequestException:
@@ -1151,9 +1277,33 @@ def _download_photo_post_playwright(
                     saved_paths = _download_slide_images(
                         image_url_groups,
                         images_dir=images_dir,
-                        fetcher=_fetch_bytes_with_context,
+                        fetcher=_fetch_bytes_parallel,
                         max_images=max_images,
+                        max_workers=4,
                     )
+                    if not saved_paths:
+                        def _fetch_bytes_with_context(img_url: str) -> bytes | None:
+                            try:
+                                api_resp = context.request.get(
+                                    img_url,
+                                    timeout=20000,
+                                    headers={"Referer": resolved_url or "https://www.tiktok.com/"},
+                                )
+                                if api_resp.ok:
+                                    body = api_resp.body()
+                                    if body:
+                                        return body
+                            except Exception:
+                                pass
+                            return None
+
+                        saved_paths = _download_slide_images(
+                            image_url_groups,
+                            images_dir=images_dir,
+                            fetcher=_fetch_bytes_with_context,
+                            max_images=max_images,
+                            max_workers=1,
+                        )
 
                     if collect_comments:
                         _scroll_and_collect_comments_on_page(
@@ -1418,36 +1568,65 @@ def collect_tiktok_post(
 
     is_photo_url = "/photo/" in resolved_url
     ydl_error: Exception | None = None
+    crawled_csv: str | None = None
 
     if not is_photo_url:
-        try:
-            bundle = _download_video_with_ytdlp(
-                url=url,
-                resolved_url=resolved_url,
-                post_id=post_id,
-                post_data_dir=post_data_dir,
+        if collect_comments:
+            print(
+                f"[Chuẩn bị dữ liệu] Đang tải video (yt-dlp) song song với thu thập bình luận vào {raw_csv_path}..."
             )
-            crawled_csv: str | None = None
-            if collect_comments:
-                print(f"[Chuẩn bị dữ liệu] Đang thu thập bình luận vào {raw_csv_path}...")
-                _, crawled_csv = crawl_tiktok_comments(
-                    url=resolved_url,
-                    output_csv=raw_csv_path,
-                    data_dir=data_dir,
-                    max_comments=max_comments,
-                    max_scrolls=max_scrolls,
-                    scroll_pause_sec=scroll_pause_sec,
-                    include_replies=include_replies,
-                    max_replies_per_comment=max_replies_per_comment,
-                    browser_channel=browser_channel,
-                    headless=headless,
-                    interactive_pause=interactive_pause,
-                    user_data_dir=user_data_dir,
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ydl_pool:
+                ydl_future = ydl_pool.submit(
+                    _download_video_with_ytdlp,
+                    url=url,
+                    resolved_url=resolved_url,
+                    post_id=post_id,
+                    post_data_dir=post_data_dir,
                 )
-            return bundle, crawled_csv
-        except Exception as exc:
-            ydl_error = exc
-            print(f"[Cảnh báo] yt-dlp không tải được video ({exc}), chuyển sang chế độ Photo/Browser...")
+                crawl_exc: Exception | None = None
+                try:
+                    _, crawled_csv = crawl_tiktok_comments(
+                        url=resolved_url,
+                        output_csv=raw_csv_path,
+                        data_dir=data_dir,
+                        max_comments=max_comments,
+                        max_scrolls=max_scrolls,
+                        scroll_pause_sec=scroll_pause_sec,
+                        include_replies=include_replies,
+                        max_replies_per_comment=max_replies_per_comment,
+                        browser_channel=browser_channel,
+                        headless=headless,
+                        interactive_pause=interactive_pause,
+                        user_data_dir=user_data_dir,
+                    )
+                except Exception as exc:
+                    crawl_exc = exc
+
+                try:
+                    bundle = ydl_future.result()
+                except Exception as exc:
+                    ydl_error = exc
+                    print(
+                        f"[Cảnh báo] yt-dlp không tải được video ({exc}), chuyển sang chế độ Photo/Browser..."
+                    )
+                else:
+                    if crawl_exc is not None:
+                        raise crawl_exc
+                    return bundle, crawled_csv
+        else:
+            try:
+                bundle = _download_video_with_ytdlp(
+                    url=url,
+                    resolved_url=resolved_url,
+                    post_id=post_id,
+                    post_data_dir=post_data_dir,
+                )
+                return bundle, None
+            except Exception as exc:
+                ydl_error = exc
+                print(
+                    f"[Cảnh báo] yt-dlp không tải được video ({exc}), chuyển sang chế độ Photo/Browser..."
+                )
 
     http_photo = _try_fetch_photo_post_http(
         resolved_url,
@@ -1456,8 +1635,7 @@ def collect_tiktok_post(
     )
     if http_photo is not None:
         bundle = _build_photo_bundle(url, post_data_dir, http_photo)
-        crawled_csv = None
-        if collect_comments:
+        if collect_comments and crawled_csv is None:
             print(f"[Chuẩn bị dữ liệu] Đang thu thập bình luận vào {raw_csv_path}...")
             _, crawled_csv = crawl_tiktok_comments(
                 url=bundle.resolved_url,
@@ -1475,6 +1653,7 @@ def collect_tiktok_post(
             )
         return bundle, crawled_csv
 
+    need_pw_comments = bool(collect_comments and crawled_csv is None)
     try:
         pw_photo = _download_photo_post_playwright(
             resolved_url,
@@ -1483,7 +1662,7 @@ def collect_tiktok_post(
             headless=headless,
             interactive_pause=interactive_pause,
             max_images=max_images,
-            collect_comments=collect_comments,
+            collect_comments=need_pw_comments,
             max_comments=max_comments,
             max_scrolls=max_scrolls,
             scroll_pause_sec=scroll_pause_sec,
@@ -1501,8 +1680,7 @@ def collect_tiktok_post(
         raise
 
     bundle = _build_photo_bundle(url, post_data_dir, pw_photo)
-    crawled_csv = None
-    if collect_comments:
+    if need_pw_comments:
         crawled_csv = _write_comments_csv(pw_photo.get("comment_rows") or [], raw_csv_path)
     return bundle, crawled_csv
 
@@ -1694,7 +1872,8 @@ def _collect_comments_sync(
     resolved_url = url
     add_rows = _make_comment_adder(collected)
 
-    with _windows_proactor_loop_context():
+    loop_ctx = _windows_proactor_loop_context() if sys.platform == "win32" else contextlib.nullcontext()
+    with loop_ctx:
         with sync_playwright() as p:
             context, page, is_persistent = _open_persistent_browser_context(
                 p,
@@ -1704,6 +1883,8 @@ def _collect_comments_sync(
             )
             browser = getattr(context, "browser", None)
             try:
+                _attach_fast_crawl_route(page)
+
                 def handle_response(response: Any) -> None:
                     resp_url = response.url
                     is_main = (
@@ -1732,7 +1913,7 @@ def _collect_comments_sync(
 
                 print(f"Đang mở trình duyệt tới: {url}")
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                time.sleep(2.5)
+                _wait_for_page_ready(page, collected=collected, max_wait_sec=2.5)
                 _dismiss_tiktok_login_modal(page)
                 resolved_url = page.url
 
@@ -1863,6 +2044,16 @@ def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
     out["comment"] = out[comment_col].fillna("").astype(str).str.strip()
     out = out[out["comment"] != ""].reset_index(drop=True)
 
+    if "is_reply" not in out.columns and "comment_type" in out.columns:
+        out["is_reply"] = (
+            out["comment_type"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .isin({"trả lời", "tra loi", "reply", "phản hồi"})
+        )
+
     defaults: dict[str, Any] = {
         "comment_id": "",
         "is_reply": False,
@@ -1882,7 +2073,16 @@ def _normalize_comments_df(df: pd.DataFrame, comment_col: str) -> pd.DataFrame:
         elif col == "is_reply":
             out[col] = out[col].map(_parse_bool)
         elif col in {"likes", "reply_count"}:
-            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype(int)
+            cleaned_num = (
+                out[col]
+                .fillna("0")
+                .astype(str)
+                .str.replace(",", "", regex=False)
+                .str.strip()
+            )
+            out[col] = pd.to_numeric(cleaned_num, errors="coerce").fillna(0).astype(int)
+        elif col in {"comment_id", "parent_comment_id", "reply_to_comment_id"}:
+            out[col] = out[col].fillna("").astype(str).map(_clean_id)
         else:
             out[col] = out[col].fillna("").astype(str)
 
@@ -1902,12 +2102,26 @@ _TABULAR_ID_DTYPES: dict[str, Any] = {
 }
 
 
+def _build_csv_id_dtypes(path: Path) -> dict[str, Any]:
+    """Áp dụng kiểu str cho cả tiêu đề 1 dòng và tiêu đề 2 dòng ('col\\n(mô tả)') để không mất độ chính xác ID."""
+    dtypes: dict[str, Any] = dict(_TABULAR_ID_DTYPES)
+    try:
+        header_df = pd.read_csv(path, encoding="utf-8-sig", nrows=0)
+        for raw_col in header_df.columns:
+            base_col = str(raw_col).split("\n", 1)[0].strip()
+            if base_col in _TABULAR_ID_DTYPES:
+                dtypes[str(raw_col)] = str
+    except Exception:
+        pass
+    return dtypes
+
+
 def _select_comment_column(
     columns: Sequence[Any],
     text_column: str | None,
     source_path: Path,
 ) -> str:
-    """Chọn cột chứa nội dung bình luận từ DataFrame tabular (hỗ trợ tiêu đề 2 dòng)."""
+    """Chọn cột chứa nội dung bình luận từ DataFrame tabular (hỗ trợ tiêu đề 1 dòng và 2 dòng)."""
     col_strs = [str(c) for c in columns]
     if text_column is not None:
         if text_column in col_strs:
@@ -1927,7 +2141,7 @@ def load_comments_dataframe(
     comments_source: str | Path | Sequence[str],
     text_column: str | None = None,
 ) -> pd.DataFrame:
-    """Đọc bình luận từ list Python hoặc file CSV / JSON, giữ nguyên metadata."""
+    """Đọc bình luận từ list Python hoặc file CSV / JSON (hỗ trợ cả CSV 1 dòng/ai_* và 2 dòng/gemma_* cũ)."""
     if not isinstance(comments_source, (str, Path)):
         rows = [
             {"comment": str(item).strip()}
@@ -1944,7 +2158,8 @@ def load_comments_dataframe(
 
     ext = path.suffix.lower()
     if ext == ".csv":
-        df = pd.read_csv(path, encoding="utf-8-sig", dtype=_TABULAR_ID_DTYPES)
+        csv_dtypes = _build_csv_id_dtypes(path)
+        df = pd.read_csv(path, encoding="utf-8-sig", dtype=csv_dtypes)
         if df.empty:
             return _normalize_comments_df(pd.DataFrame(columns=["comment"]), "comment")
 

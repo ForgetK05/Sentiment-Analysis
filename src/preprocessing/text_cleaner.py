@@ -363,10 +363,10 @@ def _extract_media_context_profile(media_context: Any) -> dict[str, Any] | None:
             if s:
                 text_parts.append(s)
     transcript = str(data.get("transcript") or "").strip()
-    if transcript:
+    clean_tr = re.sub(r"\[\d{2}:\d{2}-\d{2}:\d{2}\]", " ", transcript)[:1500] if transcript else ""
+    if clean_tr:
         # Bỏ nhãn mốc thời gian [MM:SS-MM:SS] và giới hạn độ dài để không làm loãng TF-IDF
-        clean_tr = re.sub(r"\[\d{2}:\d{2}-\d{2}:\d{2}\]", " ", transcript)
-        text_parts.append(clean_tr[:1500])
+        text_parts.append(clean_tr)
 
     raw_ref = " ".join(text_parts)
     raw_ref = _URL_PATTERN.sub(" ", raw_ref)
@@ -374,25 +374,28 @@ def _extract_media_context_profile(media_context: Any) -> dict[str, Any] | None:
     reference_doc = _build_context_bow_doc(raw_ref)
 
     caption_part = str(data.get("caption") or "").strip()
-    clean_tr = re.sub(r"\[\d{2}:\d{2}-\d{2}:\d{2}\]", " ", transcript)[:1500] if transcript else ""
     raw_media_text = _URL_PATTERN.sub(" ", f"{caption_part} {clean_tr}").replace("#", " ")
     media_text_doc = _build_context_bow_doc(raw_media_text)
 
     if not terms and not reference_doc and not media_text_doc:
         return None
 
+    terms_pattern, terms_canonical = _compile_terms_matcher(terms)
+
     return {
         "terms": terms,
         "protected_terms": protected_terms,
+        "terms_pattern": terms_pattern,
+        "terms_canonical": terms_canonical,
         "reference_doc": reference_doc,
         "media_text_doc": media_text_doc,
     }
 
 
-def _build_context_bow_doc(text: str) -> str:
+def _build_context_bow_doc(text: str, *, already_cleaned: bool = False) -> str:
     """Chuẩn hóa chuỗi giữ nguyên khoảng trắng từ ghép để so khớp TF-IDF giữa comment và video."""
     combined_stopwords = _VI_NEUTRAL_STOPWORDS | _EN_NEUTRAL_STOPWORDS
-    cleaned = clean_comment_text(text, normalize_teencode=False)
+    cleaned = text if already_cleaned else clean_comment_text(text, normalize_teencode=False)
     tokens = re.findall(r"[^\W_][\w']*", cleaned.lower(), flags=re.UNICODE)
     kept = [
         tok.strip("'")
@@ -404,23 +407,52 @@ def _build_context_bow_doc(text: str) -> str:
     return " ".join(kept)
 
 
-def _matches_any_term(text: str, terms: Sequence[str] | set[str]) -> list[str]:
-    """Trả về danh sách các thuật ngữ/thực thể video xuất hiện nguyên vẹn trong câu."""
-    if not text or not terms:
-        return []
-    matched: list[str] = []
-    seen_low: set[str] = set()
+def _compile_terms_matcher(
+    terms: Sequence[str] | set[str] | None,
+) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+    """Biên dịch duy nhất 1 biểu thức chính quy thay thế (alternation) cho toàn bộ thuật ngữ."""
+    if not terms:
+        return None, {}
+    canonical_by_low: dict[str, str] = {}
     for term in terms:
         t = str(term).strip()
         if not t:
             continue
         low = t.lower()
+        if low not in canonical_by_low:
+            canonical_by_low[low] = t
+    if not canonical_by_low:
+        return None, {}
+    ordered_terms = sorted(canonical_by_low.values(), key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<!\w)(" + "|".join(re.escape(t) for t in ordered_terms) + r")(?!\w)",
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    return pattern, canonical_by_low
+
+
+def _matches_any_term(
+    text: str,
+    terms: Sequence[str] | set[str],
+    _compiled: tuple[re.Pattern[str] | None, dict[str, str]] | None = None,
+) -> list[str]:
+    """Trả về danh sách các thuật ngữ/thực thể video xuất hiện nguyên vẹn trong câu."""
+    if not text or not terms:
+        return []
+    if _compiled is not None:
+        pattern, canonical_by_low = _compiled
+    else:
+        pattern, canonical_by_low = _compile_terms_matcher(terms)
+    if pattern is None:
+        return []
+    matched: list[str] = []
+    seen_low: set[str] = set()
+    for match in pattern.finditer(text):
+        low = match.group(1).lower()
         if low in seen_low:
             continue
-        pattern = re.compile(rf"(?<!\w){re.escape(t)}(?!\w)", flags=re.IGNORECASE | re.UNICODE)
-        if pattern.search(text):
-            seen_low.add(low)
-            matched.append(t)
+        seen_low.add(low)
+        matched.append(canonical_by_low.get(low, match.group(1)))
     return matched
 
 
@@ -639,10 +671,14 @@ def _is_name_only_comment(
     cleaned: str,
     language: str,
     protected_terms: set[str] | None = None,
+    protected_pattern: re.Pattern[str] | None = None,
 ) -> bool:
     """Phát hiện bình luận ngắn chỉ là tên bạn bè (không có @) dùng underthesea NER/POS."""
     # Không lọc nhầm thực thể/đối tượng trọng tâm của video
-    if protected_terms and _matches_any_term(cleaned, protected_terms):
+    if protected_pattern is not None:
+        if protected_pattern.search(cleaned):
+            return False
+    elif protected_terms and _matches_any_term(cleaned, protected_terms):
         return False
 
     # Không bao giờ lọc nhầm bình luận viết IN HOA toàn bộ ("HOLY TRANSITION", "NO FUCKIN WAY")
@@ -669,6 +705,10 @@ def _is_name_only_comment(
     if language == "en":
         return False
 
+    # Kiểm tra viết hoa trước khi gọi CRF NER để bỏ qua ~75-85% câu không chứa tên riêng
+    if not any(tok[:1].isupper() for tok in remaining):
+        return False
+
     try:
         ner_items = _safe_ner(" ".join(remaining))
         if ner_items:
@@ -686,8 +726,7 @@ def _is_name_only_comment(
                     all_per_or_np = False
                     break
             if has_per_or_np and all_per_or_np:
-                if any(tok[:1].isupper() for tok in remaining):
-                    return True
+                return True
     except Exception:
         pass
 
@@ -699,6 +738,7 @@ def _detect_filter_reason(
     cleaned_text: str,
     language: str,
     protected_terms: set[str] | None = None,
+    protected_pattern: re.Pattern[str] | None = None,
 ) -> str:
     """Kiểm tra bình luận nhiễu / vô nghĩa / ngôn ngữ không hỗ trợ và trả về mã lý do."""
     raw_stripped = (raw_text or "").strip()
@@ -741,7 +781,12 @@ def _detect_filter_reason(
     if language == "other":
         return "FILTERED_UNSUPPORTED_LANG"
 
-    matches_video_entity = bool(protected_terms and _matches_any_term(cleaned_text, protected_terms))
+    if protected_pattern is not None:
+        matches_video_entity = bool(protected_pattern.search(cleaned_text))
+    else:
+        matches_video_entity = bool(
+            protected_terms and _matches_any_term(cleaned_text, protected_terms)
+        )
 
     # Kiểm tra các từ vô nghĩa / seeding đơn lẻ (không lọc nếu nhắc đúng thực thể video)
     alpha_only = re.sub(r"[^\w\s]", " ", cleaned_text, flags=re.UNICODE)
@@ -756,7 +801,12 @@ def _detect_filter_reason(
             return "FILTERED_MEANINGLESS"
 
     # Kiểm tra bình luận chỉ gọi tên bạn bè không có @
-    if _is_name_only_comment(cleaned_text, language=language, protected_terms=protected_terms):
+    if not matches_video_entity and _is_name_only_comment(
+        cleaned_text,
+        language=language,
+        protected_terms=protected_terms,
+        protected_pattern=protected_pattern,
+    ):
         return "FILTERED_NAME_ONLY"
 
     return ""
@@ -805,9 +855,11 @@ class TextPreprocessor:
         seen_normalized: set[str] | None = None,
         media_context: Any = None,
         _profile: dict[str, Any] | None = None,
+        _tokenize_cache: dict[tuple[str, str], list[str]] | None = None,
     ) -> PreprocessedComment:
         profile = _profile if _profile is not None else _extract_media_context_profile(media_context)
         protected_terms = profile["protected_terms"] if profile else None
+        terms_pattern = profile.get("terms_pattern") if profile else None
 
         original = "" if text is None else str(text)
         lang = detect_language(original)
@@ -824,6 +876,7 @@ class TextPreprocessor:
                 cleaned,
                 language=lang,
                 protected_terms=protected_terms,
+                protected_pattern=terms_pattern,
             )
         elif not cleaned:
             filter_reason = "FILTERED_EMPTY"
@@ -842,7 +895,18 @@ class TextPreprocessor:
             else:
                 seen_normalized.add(norm_key)
 
-        tokens = _safe_word_tokenize(analysis_clean, language=lang) if is_valid else []
+        if is_valid:
+            if _tokenize_cache is not None:
+                cache_key = (lang, analysis_clean)
+                cached_tokens = _tokenize_cache.get(cache_key)
+                if cached_tokens is None:
+                    cached_tokens = _safe_word_tokenize(analysis_clean, language=lang)
+                    _tokenize_cache[cache_key] = cached_tokens
+                tokens = list(cached_tokens)
+            else:
+                tokens = _safe_word_tokenize(analysis_clean, language=lang)
+        else:
+            tokens = []
         segmented_text = " ".join(tokens)
         ml_text = _build_ml_text(tokens, language=lang) if tokens else ""
         sarcasm_signal = _has_sarcasm_signal(original, cleaned) if is_valid else False
@@ -851,9 +915,16 @@ class TextPreprocessor:
         relevance = 0.0
         on_topic = False
         if is_valid and profile is not None:
-            matched_terms = _matches_any_term(analysis_clean, profile["terms"])
+            compiled = (
+                (terms_pattern, profile.get("terms_canonical") or {})
+                if terms_pattern is not None
+                else None
+            )
+            matched_terms = _matches_any_term(
+                analysis_clean, profile["terms"], _compiled=compiled
+            )
             if _profile is None:
-                doc = _build_context_bow_doc(analysis_clean)
+                doc = _build_context_bow_doc(analysis_clean, already_cleaned=True)
                 scored = _score_context_relevance(
                     [doc],
                     profile["reference_doc"],
@@ -885,6 +956,7 @@ class TextPreprocessor:
         media_context: Any = None,
     ) -> list[PreprocessedComment]:
         seen_normalized: set[str] = set()
+        tokenize_cache: dict[tuple[str, str], list[str]] = {}
         profile = _extract_media_context_profile(media_context)
         results = [
             self.process_one(
@@ -892,15 +964,22 @@ class TextPreprocessor:
                 seen_normalized=seen_normalized,
                 media_context=media_context,
                 _profile=profile,
+                _tokenize_cache=tokenize_cache,
             )
             for t in texts
         ]
         if profile is not None:
             valid_indices = [i for i, item in enumerate(results) if item.is_valid]
             if valid_indices:
-                valid_docs = [
-                    _build_context_bow_doc(results[i].cleaned_text) for i in valid_indices
-                ]
+                bow_cache: dict[str, str] = {}
+                valid_docs: list[str] = []
+                for i in valid_indices:
+                    ct = results[i].cleaned_text
+                    doc = bow_cache.get(ct)
+                    if doc is None:
+                        doc = _build_context_bow_doc(ct, already_cleaned=True)
+                        bow_cache[ct] = doc
+                    valid_docs.append(doc)
                 matched_lists = [results[i].matched_video_terms for i in valid_indices]
                 scored = _score_context_relevance(
                     valid_docs,
@@ -914,42 +993,92 @@ class TextPreprocessor:
         return results
 
 
+_KEYWORD_EXTRA_STOPWORDS = {
+    "không", "chẳng", "chả", "chưa", "có", "được", "bị", "phải",
+    "rất", "quá", "lắm", "hơi", "cực", "cực_kỳ", "siêu", "thật", "thiệt",
+    "nhiều", "ít", "hơn", "nhất", "cả", "mọi", "kiểu", "nào", "đó", "này",
+    "kia", "làm", "nói", "xem", "coi", "thấy", "biết", "nhìn", "nghe",
+    "bảo", "kêu", "dùng", "xài", "muốn", "cần", "nên", "chỉ", "toàn",
+    "chút", "xíu", "tí", "thật_sự", "thực_sự", "nói_chung",
+}
+
+
+def _select_dedup_keywords(
+    scored_terms: Sequence[tuple[str, float]],
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Chọn top_k từ khóa nổi bật và loại unigram bị nuốt bởi bigram cùng điểm."""
+    ordered = sorted(
+        ((str(kw), float(sc)) for kw, sc in scored_terms if sc > 0),
+        key=lambda item: (-round(item[1], 4), -len(item[0].split()), item[0]),
+    )
+    selected: list[tuple[str, float]] = []
+    for raw_kw, sc in ordered:
+        parts = raw_kw.split()
+        if len(parts) == 1:
+            subsumed = any(
+                len(sel_kw.split()) > 1
+                and raw_kw in sel_kw.split()
+                and round(sel_sc, 4) >= round(sc, 4) - 1e-4
+                for sel_kw, sel_sc in selected
+            )
+            if subsumed:
+                continue
+        selected.append((raw_kw, sc))
+        if len(selected) >= top_k:
+            break
+    return [
+        {
+            "keyword": raw_kw.replace("_", " "),
+            "tfidf_score": round(sc, 4),
+        }
+        for raw_kw, sc in selected
+    ]
+
+
 def extract_keywords_tfidf(
     comments: Sequence[PreprocessedComment],
     polarity_labels: Sequence[str] | None = None,
     top_k: int = 10,
+    segmented_texts: Sequence[str] | None = None,
+    preprocessed_comments: Sequence[PreprocessedComment] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Trích xuất từ khóa nổi bật (song ngữ VI + EN, loại bỏ đầy đủ stopword cả 2 ngôn ngữ)."""
+    """Trích xuất từ khóa nổi bật (tái sử dụng tokens Stage 2, lọc từ trung tính trùng POS/NEG và khử trùng n-gram)."""
     from sklearn.feature_extraction.text import TfidfVectorizer
 
-    combined_stopwords = _VI_NEUTRAL_STOPWORDS | _EN_NEUTRAL_STOPWORDS
+    source_comments = preprocessed_comments if preprocessed_comments is not None else comments
+    combined_stopwords = (
+        _VI_NEUTRAL_STOPWORDS
+        | _EN_NEUTRAL_STOPWORDS
+        | _MEANINGLESS_TOKENS
+        | _KEYWORD_EXTRA_STOPWORDS
+    )
     valid_pairs: list[tuple[str, str]] = []
 
-    for idx, item in enumerate(comments):
+    for idx, item in enumerate(source_comments):
         if not item.is_valid:
             continue
         lbl = polarity_labels[idx] if polarity_labels and idx < len(polarity_labels) else "ALL"
 
-        if item.language == "en":
-            filtered_words = [
-                tok.lower().strip("'")
-                for tok in item.tokens
-                if _ALPHA_PATTERN.search(tok)
-                and len(tok.strip("'")) >= 2
-                and tok.lower() not in combined_stopwords
-                and tok.lower().strip("'") not in combined_stopwords
-            ]
+        if segmented_texts is not None and idx < len(segmented_texts) and segmented_texts[idx]:
+            raw_tokens = str(segmented_texts[idx]).split()
+        elif item.tokens:
+            raw_tokens = item.tokens
+        elif item.segmented_text:
+            raw_tokens = item.segmented_text.split()
         else:
-            pos_items = _safe_pos_tag(item.cleaned_text)
-            filtered_words = []
-            for word, tag in pos_items:
-                norm_w = word.strip().lower().replace(" ", "_")
-                if not norm_w or not _ALPHA_PATTERN.search(norm_w):
-                    continue
-                if norm_w in combined_stopwords or len(norm_w) < 2:
-                    continue
-                if tag.startswith(("N", "V", "A")) or tag == "X":
-                    filtered_words.append(norm_w)
+            raw_tokens = _safe_word_tokenize(item.cleaned_text, language=item.language)
+
+        filtered_words: list[str] = []
+        for tok in raw_tokens:
+            norm_w = tok.strip().lower().strip("'").replace(" ", "_")
+            if not norm_w or len(norm_w) < 2:
+                continue
+            if not _ALPHA_PATTERN.search(norm_w):
+                continue
+            if norm_w in combined_stopwords:
+                continue
+            filtered_words.append(norm_w)
 
         doc = " ".join(filtered_words) if filtered_words else item.ml_text
         if doc.strip():
@@ -968,24 +1097,68 @@ def extract_keywords_tfidf(
             mat = vec.fit_transform(docs)
             scores = np.asarray(mat.mean(axis=0)).ravel()
             names = vec.get_feature_names_out()
-            order = np.argsort(scores)[::-1][:top_k]
-            return [
-                {
-                    "keyword": str(names[i]).replace("_", " "),
-                    "tfidf_score": round(float(scores[i]), 4),
-                }
+            cand_limit = min(len(names), max(top_k * 4, 40))
+            order = np.argsort(scores)[::-1][:cand_limit]
+            scored_terms = [
+                (str(names[i]), float(scores[i]))
                 for i in order
                 if scores[i] > 0
             ]
+            return _select_dedup_keywords(scored_terms, top_k=top_k)
         except ValueError:
             return []
+
+    def _distinctive_pos_neg(
+        pos_list: list[str],
+        neg_list: list[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not pos_list and not neg_list:
+            return [], []
+        if not neg_list:
+            return _top_terms(pos_list), []
+        if not pos_list:
+            return [], _top_terms(neg_list)
+        try:
+            vec = TfidfVectorizer(
+                token_pattern=r"(?u)\b[\w_]{2,}\b",
+                ngram_range=(1, 2),
+                max_features=600,
+                min_df=1,
+            )
+            mat = vec.fit_transform([*pos_list, *neg_list])
+            n_pos = len(pos_list)
+            pos_mean = np.asarray(mat[:n_pos].mean(axis=0)).ravel()
+            neg_mean = np.asarray(mat[n_pos:].mean(axis=0)).ravel()
+            names = vec.get_feature_names_out()
+
+            pos_scored: list[tuple[str, float]] = []
+            neg_scored: list[tuple[str, float]] = []
+            for idx_name, raw_name in enumerate(names):
+                p_val = float(pos_mean[idx_name])
+                n_val = float(neg_mean[idx_name])
+                if p_val > 0 and p_val > n_val * 1.10:
+                    diff = p_val - n_val
+                    if diff > 1e-4:
+                        pos_scored.append((str(raw_name), diff))
+                elif n_val > 0 and n_val > p_val * 1.10:
+                    diff = n_val - p_val
+                    if diff > 1e-4:
+                        neg_scored.append((str(raw_name), diff))
+
+            return (
+                _select_dedup_keywords(pos_scored, top_k=top_k),
+                _select_dedup_keywords(neg_scored, top_k=top_k),
+            )
+        except ValueError:
+            return [], []
 
     all_docs = [d for d, _ in valid_pairs]
     pos_docs = [d for d, lbl in valid_pairs if lbl == "POS"]
     neg_docs = [d for d, lbl in valid_pairs if lbl == "NEG"]
+    pos_kw, neg_kw = _distinctive_pos_neg(pos_docs, neg_docs)
 
     return {
         "overall": _top_terms(all_docs),
-        "positive": _top_terms(pos_docs),
-        "negative": _top_terms(neg_docs),
+        "positive": pos_kw,
+        "negative": neg_kw,
     }
