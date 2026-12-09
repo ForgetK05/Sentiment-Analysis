@@ -20,6 +20,11 @@ from src.models.llm_client import (
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+DEFAULT_SLIDESHOW_TWO_PASS_THRESHOLD = 8
+DEFAULT_LOCAL_MAX_VIDEO_FRAMES = 16
+DEFAULT_GOOGLE_MAX_VIDEO_FRAMES = 24
+DEFAULT_LOCAL_HIGH_FRAME_SIZE = 448
+SILENT_TRANSCRIPT_CHAR_THRESHOLD = 30
 
 
 def _natural_sort_key(path: Path) -> list[int | str]:
@@ -283,7 +288,7 @@ class MediaAnalyzer:
         whisper_device: str = "auto",
         whisper_compute_type: str | None = None,
         whisper_beam_size: int = 2,
-        max_frames: int = 8,
+        max_frames: int | str | None = "auto",  # "auto" (8-16 Local / 8-24 Gemini theo thời lượng & lời thoại) hoặc số nguyên cố định
         image_size: int = 768,
         video_frame_size: int = 512,
         video_jpeg_quality: int = 80,
@@ -291,6 +296,7 @@ class MediaAnalyzer:
         num_ctx: int = 16384,
         repeat_penalty: float = 1.1,
         enable_two_pass_slideshow: bool = True,
+        slideshow_two_pass_threshold: int = DEFAULT_SLIDESHOW_TWO_PASS_THRESHOLD,
         two_pass_batch_size: int = 4,
         timeout: int = 180,
         gemini_model: str | None = None,
@@ -316,7 +322,8 @@ class MediaAnalyzer:
             str(whisper_compute_type).strip().lower() if whisper_compute_type else None
         )
         self.whisper_beam_size = max(1, int(whisper_beam_size))
-        self.max_frames = max(1, int(max_frames))
+        self.max_frames: int | None = self._normalize_max_frames(max_frames)
+        self.max_frames_mode: str = "auto" if self.max_frames is None else "fixed"
         self.image_size = max(128, int(image_size))
         self.video_frame_size = max(128, int(video_frame_size))
         self.video_jpeg_quality = min(95, max(50, int(video_jpeg_quality)))
@@ -324,10 +331,79 @@ class MediaAnalyzer:
         self.num_ctx = max(2048, int(num_ctx))
         self.repeat_penalty = float(repeat_penalty)
         self.enable_two_pass_slideshow = bool(enable_two_pass_slideshow)
+        self.slideshow_two_pass_threshold = max(1, int(slideshow_two_pass_threshold))
         self.two_pass_batch_size = max(1, int(two_pass_batch_size))
         self.timeout = timeout
         self._whisper: Any = None
         self._whisper_active_device: tuple[str, str] | None = None
+
+    @staticmethod
+    def _normalize_max_frames(max_frames: int | str | None) -> int | None:
+        """Chuẩn hóa `max_frames`: trả `None` cho chế độ 'auto' hoặc số nguyên dương cố định."""
+        if max_frames is None:
+            return None
+        if isinstance(max_frames, bool):
+            raise ValueError("max_frames phải là 'auto', None hoặc số nguyên dương.")
+        if isinstance(max_frames, str):
+            cleaned = max_frames.strip().lower()
+            if cleaned in {"", "auto"}:
+                return None
+            try:
+                parsed = int(cleaned)
+            except ValueError as exc:
+                raise ValueError(f"Giá trị max_frames không hợp lệ: {max_frames!r}") from exc
+            if parsed < 1:
+                raise ValueError(f"max_frames phải >= 1, nhận được: {parsed}")
+            return parsed
+        try:
+            parsed = int(max_frames)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Giá trị max_frames không hợp lệ: {max_frames!r}") from exc
+        if parsed < 1:
+            raise ValueError(f"max_frames phải >= 1, nhận được: {parsed}")
+        return parsed
+
+    def _resolve_video_sampling_plan(
+        self,
+        duration_sec: float,
+        *,
+        no_speech: bool = False,
+        frame_budget_override: int | None = None,
+    ) -> tuple[int, int]:
+        """Xác định (số khung hình mục tiêu, kích thước cạnh tối đa) theo thời lượng, lời thoại và AI provider."""
+        is_cloud = self.active_provider == "google"
+        if frame_budget_override is not None:
+            target_frames = max(1, int(frame_budget_override))
+        elif self.max_frames is not None:
+            target_frames = self.max_frames
+        else:
+            if duration_sec <= 0.0:
+                base = 10
+            elif duration_sec <= 45.0:
+                base = 8
+            elif duration_sec <= 90.0:
+                base = 10
+            elif duration_sec <= 180.0:
+                base = 16 if is_cloud else 12
+            else:
+                base = 20 if is_cloud else 16
+            if no_speech:
+                base += 4
+            cap = (
+                DEFAULT_GOOGLE_MAX_VIDEO_FRAMES
+                if is_cloud
+                else DEFAULT_LOCAL_MAX_VIDEO_FRAMES
+            )
+            target_frames = min(base, cap)
+
+        video_side = min(self.video_frame_size, self.image_size)
+        if (
+            not is_cloud
+            and target_frames >= DEFAULT_LOCAL_MAX_VIDEO_FRAMES
+            and video_side > DEFAULT_LOCAL_HIGH_FRAME_SIZE
+        ):
+            video_side = DEFAULT_LOCAL_HIGH_FRAME_SIZE
+        return target_frames, video_side
 
     @property
     def active_provider(self) -> str:
@@ -415,6 +491,7 @@ class MediaAnalyzer:
         path: Path,
         fps: float,
         max_side: int | None = None,
+        reservoir_limit: int = 64,
     ) -> list[tuple[int, np.ndarray]]:
         """Đọc tuần tự và resize ngay từng frame để chống tràn RAM với video VFR hoặc thiếu metadata."""
         cap = cv2.VideoCapture(str(path))
@@ -424,6 +501,7 @@ class MediaAnalyzer:
         sampled: list[tuple[int, np.ndarray]] = []
         stride = 15
         frame_idx = 0
+        max_keep = max(64, int(reservoir_limit))
         try:
             while True:
                 ret, frame = cap.read()
@@ -437,7 +515,7 @@ class MediaAnalyzer:
                         else int(round(frame_idx / fps))
                     )
                     sampled.append((sec, self._resize_frame_bgr(frame, target_side)))
-                    if len(sampled) > 64:
+                    if len(sampled) > max_keep:
                         sampled = sampled[::2]
                         stride *= 2
                 frame_idx += 1
@@ -483,7 +561,13 @@ class MediaAnalyzer:
 
         return [(non_blank[i][0], non_blank[i][1]) for i in kept_indices]
 
-    def extract_video_frames(self, video_path: str | Path) -> list[str]:
+    def _extract_video_frames_internal(
+        self,
+        video_path: str | Path,
+        *,
+        max_frames: int | None = None,
+        no_speech: bool = False,
+    ) -> tuple[list[str], float, int]:
         path = Path(video_path)
         if not path.is_file():
             raise FileNotFoundError(f"Không tìm thấy file video: {path}")
@@ -492,16 +576,28 @@ class MediaAnalyzer:
         if not cap.isOpened():
             raise ValueError(f"Không thể mở file video: {path}")
 
-        video_side = min(self.video_frame_size, self.image_size)
         sampled_pairs: list[tuple[int, np.ndarray]] = []
         fps = 30.0
+        duration_sec = 0.0
+        target_frames = 8
+        video_side = min(self.video_frame_size, self.image_size)
         try:
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
             fps = raw_fps if raw_fps > 0.0 else 30.0
+            duration_sec = (
+                (total_frames / fps)
+                if (total_frames > 0 and fps > 0.0)
+                else 0.0
+            )
+            target_frames, video_side = self._resolve_video_sampling_plan(
+                duration_sec,
+                no_speech=no_speech,
+                frame_budget_override=max_frames,
+            )
 
             if total_frames > 0:
-                num_samples = min(self.max_frames, total_frames)
+                num_samples = min(target_frames, total_frames)
                 start_idx = int(total_frames * 0.03) if total_frames > 30 else 0
                 end_idx = int(total_frames * 0.95) if total_frames > 30 else total_frames - 1
                 indices = sorted(
@@ -529,16 +625,28 @@ class MediaAnalyzer:
             cap.release()
 
         # Fallback an toàn nếu thiếu total_frames hoặc video VFR seek thất bại
-        if len(sampled_pairs) < min(2, self.max_frames):
-            seq_pairs = self._read_video_sequential_safe(path, fps=fps, max_side=video_side)
+        if len(sampled_pairs) < min(2, target_frames):
+            seq_pairs = self._read_video_sequential_safe(
+                path,
+                fps=fps,
+                max_side=video_side,
+                reservoir_limit=max(64, target_frames * 2),
+            )
             if seq_pairs:
-                if len(seq_pairs) <= self.max_frames:
+                if duration_sec <= 0.0 and seq_pairs[-1][0] > 0:
+                    duration_sec = float(seq_pairs[-1][0])
+                    target_frames, video_side = self._resolve_video_sampling_plan(
+                        duration_sec,
+                        no_speech=no_speech,
+                        frame_budget_override=max_frames,
+                    )
+                if len(seq_pairs) <= target_frames:
                     sampled_pairs = seq_pairs
                 else:
                     pick = np.linspace(
                         0,
                         len(seq_pairs) - 1,
-                        num=self.max_frames,
+                        num=target_frames,
                         dtype=int,
                     ).tolist()
                     sampled_pairs = [seq_pairs[pos] for pos in pick]
@@ -560,6 +668,20 @@ class MediaAnalyzer:
                     already_resized=True,
                 )
             )
+        return frames_b64, duration_sec, target_frames
+
+    def extract_video_frames(
+        self,
+        video_path: str | Path,
+        *,
+        max_frames: int | None = None,
+        no_speech: bool = False,
+    ) -> list[str]:
+        frames_b64, _duration_sec, _target_frames = self._extract_video_frames_internal(
+            video_path,
+            max_frames=max_frames,
+            no_speech=no_speech,
+        )
         return frames_b64
 
     def _decode_audio_16k_mono(self, video_path: str | Path) -> tuple[bool, np.ndarray]:
@@ -871,7 +993,7 @@ class MediaAnalyzer:
         self.llm_client.unload_local_model()
 
     def _sample_image_paths(self, paths: list[Path], limit: int | None = None) -> list[Path]:
-        cap = self.max_frames if limit is None else max(1, limit)
+        cap = self.slideshow_two_pass_threshold if limit is None else max(1, limit)
         if len(paths) <= cap:
             return paths
         indices = np.linspace(0, len(paths) - 1, num=cap, dtype=int)
@@ -932,7 +1054,7 @@ class MediaAnalyzer:
         all_paths: list[Path],
         think: bool = False,
     ) -> str:
-        """Pass 1 cho slideshow dài (> max_frames): đọc OCR và mô tả ngắn theo từng lô ảnh."""
+        """Pass 1 cho slideshow dài (> slideshow_two_pass_threshold): đọc OCR và mô tả ngắn theo từng lô ảnh."""
         total = len(all_paths)
         note_blocks: list[str] = []
         for start in range(0, total, self.two_pass_batch_size):
@@ -990,23 +1112,44 @@ class MediaAnalyzer:
             if enable_audio:
                 whisper_prompt = caption.strip() if caption.strip() else None
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_frames = pool.submit(self.extract_video_frames, video_path)
+                    fut_frames = pool.submit(
+                        self._extract_video_frames_internal,
+                        video_path,
+                        no_speech=False,
+                    )
                     fut_audio = pool.submit(
                         self.transcribe_audio,
                         video_path,
                         language=language,
                         initial_prompt=whisper_prompt,
                     )
-                    images_b64 = fut_frames.result()
+                    images_b64, duration_sec, initial_target_frames = fut_frames.result()
                     has_audio, transcript = fut_audio.result()
+                if (
+                    self.max_frames is None
+                    and len(transcript.strip()) < SILENT_TRANSCRIPT_CHAR_THRESHOLD
+                ):
+                    boosted_target, _ = self._resolve_video_sampling_plan(
+                        duration_sec,
+                        no_speech=True,
+                    )
+                    if boosted_target > initial_target_frames:
+                        images_b64, _, _ = self._extract_video_frames_internal(
+                            video_path,
+                            no_speech=True,
+                        )
             else:
-                images_b64 = self.extract_video_frames(video_path)
+                images_b64, _, _ = self._extract_video_frames_internal(
+                    video_path,
+                    no_speech=True,
+                )
             num_frames_used = len(images_b64)
         else:
             total = len(all_paths)
-            if self.enable_two_pass_slideshow and total > self.max_frames:
+            slide_limit = self.slideshow_two_pass_threshold
+            if self.enable_two_pass_slideshow and total > slide_limit:
                 slide_notes = self._extract_slideshow_two_pass_notes(all_paths, think=think)
-                sampled_paths = self._sample_image_paths(all_paths, limit=min(4, self.max_frames))
+                sampled_paths = self._sample_image_paths(all_paths, limit=min(4, slide_limit))
                 index_map = {p: idx + 1 for idx, p in enumerate(all_paths)}
                 images_b64 = [
                     self.load_image_base64(p, label=f"Anh {index_map[p]}/{total}")
@@ -1014,7 +1157,7 @@ class MediaAnalyzer:
                 ]
                 num_frames_used = total
             else:
-                sampled_paths = self._sample_image_paths(all_paths)
+                sampled_paths = self._sample_image_paths(all_paths, limit=slide_limit)
                 used_paths = sampled_paths
                 images_b64 = [
                     self.load_image_base64(p, label=f"Anh {i}/{len(sampled_paths)}")

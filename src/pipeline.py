@@ -699,6 +699,9 @@ class SentimentPipeline:
         cpu_quantize: bool = False,
         min_dl_lang_count: int = 5,
         llm_client: LLMClient | None = None,
+        max_frames: int | str | None = "auto",
+        video_frame_size: int = 512,
+        slideshow_two_pass_threshold: int = 8,
     ) -> None:
         resolved_profile = (
             runtime_profile
@@ -738,6 +741,9 @@ class SentimentPipeline:
             whisper_device=self.runtime_profile.whisper_device,
             whisper_compute_type=self.runtime_profile.whisper_compute_type,
             whisper_beam_size=self.runtime_profile.whisper_beam_size,
+            max_frames=max_frames,
+            video_frame_size=video_frame_size,
+            slideshow_two_pass_threshold=slideshow_two_pass_threshold,
             gemini_model=gemini_model,
             gemini_api_key=gemini_api_key,
             env_path=env_path,
@@ -1780,6 +1786,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--en-sentiment-model", default=DEFAULT_EN_SENTIMENT_MODEL)
     parser.add_argument("--en-emotion-model", default=DEFAULT_EN_EMOTION_MODEL)
     parser.add_argument("--whisper-model", default="small")
+    parser.add_argument(
+        "--max-frames",
+        default="auto",
+        help="Số khung hình tách từ video ở GĐ 1: 'auto' (mặc định: 8–16 Local / 8–24 Gemini theo thời lượng & lời thoại) hoặc nhập số nguyên dương cố định.",
+    )
+    parser.add_argument(
+        "--video-frame-size",
+        type=int,
+        default=512,
+        help="Kích thước cạnh tối đa (px) cho khung hình video ở GĐ 1 (mặc định: 512; Local tự hạ xuống 448 khi >= 16 khung).",
+    )
+    parser.add_argument(
+        "--slideshow-two-pass-threshold",
+        type=int,
+        default=8,
+        help="Ngưỡng số ảnh tối đa của Photo Mode trước khi bật chế độ đọc OCR 2-pass theo lô 4 ảnh (mặc định: 8).",
+    )
     parser.add_argument("--data-dir", default="data", help="Thư mục lưu dữ liệu thô thu thập.")
     parser.add_argument("--output", default="outputs", help="Thư mục lưu kết quả cuối sau xử lý.")
     parser.add_argument("--save-chart", default=None, help="Đường dẫn lưu riêng file dashboard (tùy chọn).")
@@ -1810,6 +1833,9 @@ def main() -> None:
         whisper_device=runtime_profile.whisper_device,
         whisper_compute_type=runtime_profile.whisper_compute_type,
         whisper_beam_size=runtime_profile.whisper_beam_size,
+        max_frames=args.max_frames,
+        video_frame_size=args.video_frame_size,
+        slideshow_two_pass_threshold=args.slideshow_two_pass_threshold,
         gemini_model=args.gemini_model,
         env_path=args.env_file,
         llm_client=shared_llm_client,

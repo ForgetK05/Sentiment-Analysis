@@ -28,7 +28,7 @@ Tài liệu này hướng dẫn từng bước từ máy trắng để thiết l
 | Giai đoạn | Thành phần / Mã mô hình | Luồng dữ liệu (`Đầu vào → Đầu ra`) | Thiết bị chạy | Vị trí lưu trữ cục bộ |
 | :--- | :--- | :--- | :--- | :--- |
 | **Giai đoạn 0** (Chuẩn bị dữ liệu) | `yt-dlp` + `Playwright` (`msedge` / `chrome`) | Link TikTok (hoặc thư mục cục bộ) → `video.mp4` / `images/`, `metadata.json`, `raw_comments.csv` | **CPU + Trình duyệt** | `data/<post_id>/` & `.browser_profile/tiktok_edge` |
-| **Giai đoạn 1** (AI Đầu vào) | `gemma4-e2b-opt` (từ `gemma4:e2b`, fallback Google Gemini API) | Tối đa 8 khung hình `768px` + `caption` + transcript Whisper → `media_context.json` (17 trường) | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` (~4.27 GB) & `data/<post_id>/media_context.json` |
+| **Giai đoạn 1** (AI Đầu vào) | `gemma4-e2b-opt` (từ `gemma4:e2b`, fallback Google Gemini API) | `8–16` khung hình video thích ứng (`512px`/`448px`; tối đa `24` khung với Gemini API) hoặc ảnh Photo Mode `768px` + `caption` + transcript Whisper → `media_context.json` (17 trường) | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` (~4.27 GB) & `data/<post_id>/media_context.json` |
 | **Giai đoạn 1** (ASR) | `Faster-Whisper` (`small`) + `PyAV` | Luồng audio từ `video.mp4` (`16 kHz mono`) → lời thoại kèm mốc thời gian `[MM:SS-MM:SS]` | **CUDA (`int8_float16`)** hoặc **CPU (`int8`)** theo `RuntimeProfile` | Cache HuggingFace (`%USERPROFILE%\.cache\huggingface` hoặc `HF_HOME`) |
 | **Giai đoạn 2** (NLP & Lọc nhiễu) | `underthesea` + Bộ lọc 7 tầng + `TF-IDF` ngữ cảnh | `raw_comments.csv` + `media_context.json` → tập hợp lệ (`vi`/`en` có `is_on_topic`) + nhánh nhiễu | **CPU + RAM** | Chạy trực tiếp trong bộ nhớ |
 | **Giai đoạn 3A** (ML cổ điển v4) | **Classical ML v4** (**4 họ thuật toán**; Core Top-5 `LR`/`Ridge`/`SGD`/`LinearSVC`/`NBSVM` + `ml_ensemble`; `--full-models` đủ 10+1 & 6+1) | Tập hợp lệ `vi`/`en` → xác suất `POS/NEU/NEG` & nhãn mô hình ML + Từ điển song ngữ (xem [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md)) | **CPU + RAM** | `models/classical_ml/vi/` (~101.6 MB) & `models/classical_ml/en/` (~134.3 MB) |
@@ -206,7 +206,7 @@ PARAMETER top_k 64
 ```
 
 **Giải thích tham số `Modelfile` & cách mã Python ghi đè:**
-- `num_ctx 16384`: Mở rộng cửa sổ ngữ cảnh từ 4.096 mặc định lên **16.384 tokens** (đủ chứa tối đa `max_frames=8` khung hình `768px` + transcript Whisper + caption + system prompt).
+- `num_ctx 16384`: Mở rộng cửa sổ ngữ cảnh từ 4.096 mặc định lên **16.384 tokens** (đủ chứa chuỗi khung hình video thích ứng `8–16` khung `512px` — tự hạ `448px` ở `16` khung trên Local — hoặc lô `4` ảnh `768px` + transcript Whisper + caption + system prompt).
 - `num_gpu 99`: Yêu cầu Ollama đẩy tối đa số lớp mạng lên GPU rời.
 - `temperature 1.0`, `top_p 0.95`, `top_k 64`: Cấu hình nền khi chat tự do. Khi chạy Pipeline chính, `MediaAnalyzer` (`src/models/media_context.py`) chủ động truyền `temperature=0.1`, `top_p=0.9`, `think=False`, `format=MEDIA_RESPONSE_SCHEMA`, còn `GemmaAuditor` (`src/models/gemma_auditor.py`) truyền `temperature=0.1`, `top_p=0.9`, `think=False`, `format=BATCH_AUDIT_SCHEMA` / `VERDICT_SCHEMA` để ép đầu ra JSON chính xác.
 
