@@ -32,8 +32,8 @@ Tài liệu này hướng dẫn từng bước từ máy trắng để thiết l
 | **Giai đoạn 1** (ASR) | `Faster-Whisper` (`small`) + `PyAV` | Luồng audio từ `video.mp4` (`16 kHz mono`) → lời thoại kèm mốc thời gian `[MM:SS-MM:SS]` | **CUDA (`int8_float16`)** hoặc **CPU (`int8`)** theo `RuntimeProfile` | Cache HuggingFace (`%USERPROFILE%\.cache\huggingface` hoặc `HF_HOME`) |
 | **Giai đoạn 2** (NLP & Lọc nhiễu) | `underthesea` + Bộ lọc 7 tầng + `TF-IDF` ngữ cảnh | `raw_comments.csv` + `media_context.json` → tập hợp lệ (`vi`/`en` có `is_on_topic`) + nhánh nhiễu | **CPU + RAM** | Chạy trực tiếp trong bộ nhớ |
 | **Giai đoạn 3A** (ML cổ điển v4) | **Classical ML v4** (**4 họ thuật toán**; Core Top-5 `LR`/`Ridge`/`SGD`/`LinearSVC`/`NBSVM` + `ml_ensemble`; `--full-models` đủ 10+1 & 6+1) | Tập hợp lệ `vi`/`en` → xác suất `POS/NEU/NEG` & nhãn mô hình ML + Từ điển song ngữ (xem [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md)) | **CPU + RAM** | `models/classical_ml/vi/` (~101.6 MB) & `models/classical_ml/en/` (~134.3 MB) |
-| **Giai đoạn 3B** (DL Tiếng Việt) | `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion` | Tập `vi` ($\ge 5$ câu) → xác suất cực tính & 7 cung bậc cảm xúc (`max_length=256`) | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
-| **Giai đoạn 3B** (DL Tiếng Anh) | `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base` | Tập `en` ($\ge 5$ câu) → xác suất cực tính & 7 cung bậc cảm xúc | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
+| **Giai đoạn 3B** (DL Tiếng Việt) | `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion` | Tập `vi` (`≥ 5` câu) → xác suất cực tính & 7 cung bậc cảm xúc (`max_length=256`) | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
+| **Giai đoạn 3B** (DL Tiếng Anh) | `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base` | Tập `en` (`≥ 5` câu) → xác suất cực tính & 7 cung bậc cảm xúc | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
 | **Giai đoạn 4** (AI Đầu ra — Tắt mặc định) | `gemma4-e2b-opt` *(tự fallback Google Gemini API nếu Ollama tắt)* | Kết quả GĐ 3 + `media_context.json` → `ai_*` (giữ nguyên GĐ 3), `model_comparison`, `ai_audit_verdict` | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` & `data/<post_id>/audit_cache.json` |
 | **Giai đoạn 5** (Xuất & Trực quan hóa) | `_export_outputs()` + `visualization.py` + `report_html.py` | Toàn bộ dữ liệu `GĐ 0 → GĐ 4` → `report.html`, 4 CSV, `report.json`, 2–3 PNG Dashboard | **CPU + RAM** | `outputs/<run_name>/` |
 
@@ -400,7 +400,7 @@ Mặc định, `transformers`, `huggingface_hub` và `faster-whisper` lưu cache
    python -m src.models.classical_ml --lang vi en --retrain
    # Hoặc thêm --no-tune để huấn luyện nhanh bằng siêu tham số mặc định
    ```
-3. **Bộ mô hình Transformer (`RuntimeProfile` tự thích ứng CUDA/MPS/CPU, tải lười theo ngôn ngữ có $\ge$ `min_dl_lang_count` = 5 bình luận):**
+3. **Bộ mô hình Transformer (`RuntimeProfile` tự thích ứng CUDA/MPS/CPU, tải lười theo ngôn ngữ có ≥ `min_dl_lang_count` = 5 bình luận):**
    - Nhánh `vi`: `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion`.
    - Nhánh `en`: `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base`.
 

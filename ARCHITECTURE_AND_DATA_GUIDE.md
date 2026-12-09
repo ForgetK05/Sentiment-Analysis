@@ -190,7 +190,7 @@ flowchart TD
 1. **Pha 1 — Chuẩn bị Ngữ cảnh (`Giai đoạn 1`, nếu có media & bật `run_media_analysis=True`):** Ollama nạp `gemma4-e2b-opt` lên GPU 4 GB để đọc tối đa 8 khung hình 768px (hoặc chạy 2-pass với slideshow dài) + transcript Whisper (`faster-whisper small`, `int8_float16` trên CUDA hoặc `int8` trên CPU) và sinh JSON ngữ cảnh Evidence-First. Kết thúc pha, `unload_ollama_model()` gửi `"keep_alive": 0` xả sạch VRAM và `unload_whisper_model()` giải phóng Whisper khỏi RAM.
 2. **Pha 2 — Lõi Phân tích 3 Tầng (`Giai đoạn 2 & 3`):**
    - Toàn bộ `underthesea`, trích `FeatureUnion` TF-IDF và bộ **Classical ML v4** (`polarity_core.joblib` `< 16 MB`, nạp `< 0.5s`) chạy trên CPU.
-   - Với các mô hình Transformer (`--engine hybrid` và ngôn ngữ có $\ge \text{min\_dl\_lang\_count} = 5$ bình luận): trên GPU $3.0\text{–}5.99$ GB VRAM (như RTX 3050 4 GB), bật **`FP16` (`torch.amp.autocast`) + `sequential_offload`** (nạp tuần tự từng model lên CUDA rồi đưa về CPU + `empty_cache()`), kết hợp khử trùng lặp & sắp xếp theo độ dài câu để rút thời gian GĐ 3 xuống còn **`~4.1–5.8s`** ấm cache; trên máy không có GPU chạy CPU (tùy chọn `--cpu-quantize` INT8).
+   - Với các mô hình Transformer (`--engine hybrid` và ngôn ngữ có ≥ `min_dl_lang_count = 5` bình luận): trên GPU `3.0–5.99` GB VRAM (như RTX 3050 4 GB), bật **`FP16` (`torch.amp.autocast`) + `sequential_offload`** (nạp tuần tự từng model lên CUDA rồi đưa về CPU + `empty_cache()`), kết hợp khử trùng lặp & sắp xếp theo độ dài câu để rút thời gian GĐ 3 xuống còn **`~4.1–5.8s`** ấm cache; trên máy không có GPU chạy CPU (tùy chọn `--cpu-quantize` INT8).
 3. **Pha 3 — Chiếm lại GPU (`Giai đoạn 4`, tùy chọn):** Chỉ chạy khi `run_ai_audit=True` — Ollama nạp lại `gemma4-e2b-opt` lên GPU (hoặc gọi Google Gemini API dự phòng) để chấm độc lập theo từng lô 8–20 bình luận (có hỗ trợ đĩa đệm `audit_cache.json` trừ khi bật `--no-audit-cache`). Nếu tắt Giai đoạn 4 (`run_ai_audit=False` hoặc `--no-ai-audit`), pipeline bỏ qua hoàn toàn pha này.
 
 ### 2.4. Truy vết thực tế một bình luận xuyên suốt đường ống (Giai đoạn 0 → Giai đoạn 5)
@@ -306,10 +306,10 @@ Lấy đúng 1 bình luận thật từ lượt chạy video tiếng Việt **`7
 | :--- | :--- |
 | `AnalyzedComment` (`dataclass`) | Lưu toàn bộ metadata, tiền xử lý, kết quả chính (`polarity_*`, `emotion_*`), ngữ cảnh video (`is_on_topic`, `context_relevance`, `matched_video_terms`, `context_alignment`), nhãn dự đoán riêng của các mô hình Classical ML v4 + Lexicon, Deep Learning (`pred_phobert`, `pred_visobert`, `pred_roberta`), và Emotion ML. |
 | `_HFSequenceClassifier` & `RuntimeProfile` | Nạp lười 5 mô hình HuggingFace, khử trùng lặp chuỗi đầu vào, sắp xếp giảm dần theo độ dài trước khi chia batch (`max_length=256`) để giảm padding; tự bật **CUDA FP16 + `sequential_offload`** trên GPU `3–6 GB` VRAM, hoặc **Dynamic INT8 quantization** (`--cpu-quantize`) trên CPU; tự giảm đôi `batch_size` khi OOM và fallback an toàn về CPU. |
-| `CommentAnalyzer(engine_mode="hybrid" \| "classical", ...)` | - **Chế độ `hybrid` (mặc định):** Kết hợp Transformer (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `PhoBERT-Emotion`, `DistilRoBERTa-Emotion`) với `ML Meta-Ensemble v4` và `Lexicon`. Tự động bỏ qua Transformer cho ngôn ngữ thiểu số có `< min_dl_lang_count` (`5`) bình luận (dùng `ML + Lexicon` và `emo_ensemble` thay thế để tiết kiệm thời gian nạp model).<br>- **Chế độ `classical`:** Bỏ qua hoàn toàn `torch`/`transformers` (0% Deep Learning), dùng **`0.85 * ML_Ensemble + 0.15 * Lexicon`** cho Polarity và **`ML_Emotion_Ensemble`** cho Emotion; bổ sung bộ giảm nhiễu cảm xúc EN trung tính (`NEU` & `emo_conf < 0.72` không có cue mạnh $\to$ `"Other"`). |
+| `CommentAnalyzer(engine_mode="hybrid" \| "classical", ...)` | - **Chế độ `hybrid` (mặc định):** Kết hợp Transformer (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `PhoBERT-Emotion`, `DistilRoBERTa-Emotion`) với `ML Meta-Ensemble v4` và `Lexicon`. Tự động bỏ qua Transformer cho ngôn ngữ thiểu số có `< min_dl_lang_count` (`5`) bình luận (dùng `ML + Lexicon` và `emo_ensemble` thay thế để tiết kiệm thời gian nạp model).<br>- **Chế độ `classical`:** Bỏ qua hoàn toàn `torch`/`transformers` (0% Deep Learning), dùng **`0.85 * ML_Ensemble + 0.15 * Lexicon`** cho Polarity và **`ML_Emotion_Ensemble`** cho Emotion; bổ sung bộ giảm nhiễu cảm xúc EN trung tính (`NEU` & `emo_conf < 0.72` không có cue mạnh → `"Other"`). |
 | Trọng số **Confidence-Weighted Ensemble** (`_branch_weight` + `_ensemble_formula_info()`) | Nhân trọng số cơ sở của từng nhánh với hệ số sắc nét `clamp(0.55 + margin, 0.35, 1.35)` rồi **chuẩn hóa tổng xác suất về `1.0` trước khi chạy 4 luật hậu xử lý**:<br>- **Hybrid (`vi`):** `0.40 × PhoBERT + 0.20 × ViSoBERT + 0.25 × ML_Ensemble_VI + 0.15 × Lexicon_VI`<br>- **Hybrid (`en`):** `0.60 × Twitter-RoBERTa + 0.25 × ML_Ensemble_EN + 0.15 × Lexicon_EN`<br>- **Classical / Tail `< min_dl_lang_count`:** `0.85 × ML_Ensemble + 0.15 × Lexicon` |
 | 4 luật hậu xử lý ngữ cảnh & cảm xúc (sau chuẩn hóa) | 1) **Bảo vệ thực thể & lời khen xúc động** (`_extract_protected_media_terms` giữ thực thể `>= 3` ký tự và viết hoa toàn bộ `>= 2` ký tự; tăng `POS` khi không mỉa mai/phản bác); 2) **Trêu vui có emoji cười** (`_PLAYFUL_LAUGH_PATTERN`) giảm phạt `NEG` giả (mạnh hơn trên video hài); 3) **Phản bác/mỉa mai có kiểm tra phủ định** (`_has_active_pattern(..., _DISAGREEMENT_CUE_PATTERN)`) kéo các ca mỉa mai nhận nhầm `POS` về `NEG`; 4) **Nhất quán Emotion–Polarity** (`Anger`/`Disgust`/`Fear`, `emo_conf >= 0.60`, `lex_NEG >= 0.55`). |
-| `compute_polarity_score(...)` | Quy đổi xác suất cuối thành điểm liên tục `[-1.0, +1.0]` với các dải **không chồng lấn** khớp `polarity_label`: **`NEG` $\le -0.16$** (`[-1.0, -0.16]`), **`NEU` $\in [-0.14, +0.14]$**, **`POS` $\ge +0.16$** (`[+0.16, +1.0]`). |
+| `compute_polarity_score(...)` | Quy đổi xác suất cuối thành điểm liên tục `[-1.0, +1.0]` với các dải **không chồng lấn** khớp `polarity_label`: **`NEG ≤ -0.16`** (`[-1.0, -0.16]`), **`NEU ∈ [-0.14, +0.14]`**, **`POS ≥ +0.16`** (`[+0.16, +1.0]`). |
 | `needs_audit`, `_build_confidence_distribution()` & `summarize()` | Đánh dấu `needs_audit = True` khi mô hình bất đồng (`ViSoBERT != PhoBERT` hoặc `SVM != NBSVM` / `LR != SVM`), `polarity_confidence < 0.65`, `has_sarcasm_signal`, hoặc `extra_needs_audit`. `summarize()` tính phân bố 3 mức độ tin cậy (`Cao ≥80%`, `Trung bình 65–80%`, `Cần rà soát <65%` + `branch_agreement_pct`), lưu `runtime_profile` và dùng `_compact_benchmark_metrics()` giữ `report.json` gọn nhẹ. |
 
 ### 3.8. `src/models/gemma_auditor.py` (1.068 dòng) — Giai đoạn 4: AI Đầu ra (Đối chiếu & So sánh độc lập)
@@ -338,8 +338,8 @@ Lấy đúng 1 bình luận thật từ lượt chạy video tiếng Việt **`7
 - **`detect_runtime_profile(requested_device="auto", cpu_quantize=False)`:** Tự động phát hiện hệ điều hành (`win32`/`linux`/`darwin`), số nhân CPU, dung lượng RAM (`psutil` / Win32 API / `/proc/meminfo` / `sysctl`), GPU NVIDIA CUDA (tên GPU & VRAM thực tế) và Apple Silicon MPS.
 - **Quyết định tham số an toàn (`RuntimeProfile`):**
   - Tự bật `dl_use_fp16 = True` khi `CUDA VRAM >= 3.0 GB` và **`dl_sequential_offload = True`** khi `3.0 <= VRAM < 6.0 GB` (đẩy từng model lên CUDA rồi giải phóng về CPU sau mỗi model).
-  - Chọn `dl_batch_size` (`64` với VRAM $\ge 6$ GB; `32` với VRAM $3\text{–}6$ GB / MPS / CPU $\ge 12$ GB RAM; `16` với VRAM $< 3$ GB hoặc CPU $< 12$ GB RAM).
-  - Thiết lập `whisper_device` / `whisper_compute_type` (`cuda/int8_float16` hoặc `float16` trên GPU $\ge 3$ GB; `cpu/int8` khi không có GPU), `ml_train_workers` (`1` nếu RAM $< 8$ GB, ngược lại `min(4, cpu-1)`), và gọi `apply_cpu_thread_settings()` để giới hạn `torch.set_num_threads()`.
+  - Chọn `dl_batch_size` (`64` với VRAM `≥ 6` GB; `32` với VRAM `3–6` GB / MPS / CPU `≥ 12` GB RAM; `16` với VRAM `< 3` GB hoặc CPU `< 12` GB RAM).
+  - Thiết lập `whisper_device` / `whisper_compute_type` (`cuda/int8_float16` hoặc `float16` trên GPU `≥ 3` GB; `cpu/int8` khi không có GPU), `ml_train_workers` (`1` nếu RAM `< 8` GB, ngược lại `min(4, cpu-1)`), và gọi `apply_cpu_thread_settings()` để giới hạn `torch.set_num_threads()`.
 
 ---
 
@@ -361,8 +361,8 @@ Tệp `metadata.json` do `download_tiktok_media()` (Giai đoạn 0) sinh ra đ�
 | 8 | `uploader` | `str` | Tên định danh kênh — `"chichbong_chichchoe"` | Handle (`uploader_id`) của chủ kênh đăng bài trên TikTok. |
 | 9 | `title` | `str` | Chuỗi tiêu đề — `"TikTok video #7712874877576891669"` | Tiêu đề bài đăng do `yt-dlp` trích xuất. |
 | 10 | `duration` | `float` \| `null` | Số dương (giây) hoặc `null` — `34.0` | Thời lượng video tính bằng giây (`null` nếu là bài đăng ảnh Photo Mode). |
-| 11 | `like_count` | `int` | Số nguyên $\ge 0$ — `96700` | Tổng số lượt tim (likes) của bài đăng tại thời điểm thu thập. |
-| 12 | `comment_count` | `int` | Số nguyên $\ge 0$ — `469` | Tổng số bình luận công khai hiển thị trên TikTok (dùng để đối chiếu tỷ lệ crawl được). |
+| 11 | `like_count` | `int` | Số nguyên `≥ 0` — `96700` | Tổng số lượt tim (likes) của bài đăng tại thời điểm thu thập. |
+| 12 | `comment_count` | `int` | Số nguyên `≥ 0` — `469` | Tổng số bình luận công khai hiển thị trên TikTok (dùng để đối chiếu tỷ lệ crawl được). |
 | 13 | `metadata_path` | `str` | Đường dẫn tệp — `"data\\7712874877576891669\\metadata.json"` | Đường dẫn lưu chính tệp `metadata.json` này. |
 
 ### 4.2. `data/<post_id>/raw_comments.csv` — Dữ liệu bình luận thô đầu vào
@@ -381,8 +381,8 @@ Tệp `raw_comments.csv` do `crawl_tiktok_comments()` (Giai đoạn 0) ghi ra v�
 | 5 | `parent_comment_id` | `str` | Chuỗi số 19 chữ số hoặc `""` — `"7713163557840306962"` | Mã `comment_id` của bình luận cha khi `is_reply == True` (bảo toàn cấu trúc cây hội thoại). |
 | 6 | `username` | `str` | Handle TikTok — `"chimsonto18cmti"` | Tên tài khoản (`unique_id`) của người viết bình luận. |
 | 7 | `nickname` | `str` | Chuỗi hiển thị — `"đc mẹ cho 10 k"` | Tên hiển thị trên trang cá nhân người bình luận. |
-| 8 | `likes` | `int` | Số nguyên $\ge 0$ — `1603` | Số lượt thích của bình luận; là khóa sắp xếp ưu tiên từ trên xuống ở `GĐ 0`, `GĐ 5` và là tín hiệu chọn ca ưu tiên ở `GĐ 4`. |
-| 9 | `reply_count` | `int` | Số nguyên $\ge 0$ — `47` | Số lượng phản hồi con hiển thị dưới bình luận gốc. |
+| 8 | `likes` | `int` | Số nguyên `≥ 0` — `1603` | Số lượt thích của bình luận; là khóa sắp xếp ưu tiên từ trên xuống ở `GĐ 0`, `GĐ 5` và là tín hiệu chọn ca ưu tiên ở `GĐ 4`. |
+| 9 | `reply_count` | `int` | Số nguyên `≥ 0` — `47` | Số lượng phản hồi con hiển thị dưới bình luận gốc. |
 | 10 | `created_at` | `str` | `YYYY-MM-DD HH:MM:SS` — `"2026-11-28 17:14:12"` | Thời điểm đăng bình luận đã quy đổi từ Unix timestamp sang giờ địa phương. |
 | 11 | `post_url` | `str` | URL bài đăng TikTok — `"https://www.tiktok.com/@chichbong_chichchoe/..."` | Đường dẫn bài đăng nơi thu thập bình luận. |
 
@@ -480,8 +480,8 @@ Tệp `final_results.csv` chỉ chứa các **bình luận sạch hợp lệ thu
 | 4 | `reply_id` | `str` | Chuỗi 19 chữ số hoặc `""` — `"7713187942735725333"` | `raw_comments.csv` | ID của câu trả lời khi `comment_type == "Trả lời"` (`""` ở bình luận chính). |
 | 5 | `parent_comment_id` | `str` | Chuỗi 19 chữ số hoặc `""` — `"7713163557840306962"` | `raw_comments.csv` | ID bình luận cha giúp nhóm mọi phản hồi thuộc cùng 1 luồng thảo luận. |
 | 6 | `username` | `str` | Handle TikTok — `"chimsonto18cmti"` | `raw_comments.csv` | Tên tài khoản người viết bình luận. |
-| 7 | `likes` | `int` | $\ge 0$ — `1603` | `raw_comments.csv` | Lượt thích bình luận; bình luận càng nhiều tim càng phản ánh quan điểm được đám đông đồng tình. |
-| 8 | `reply_count` | `int` | $\ge 0$ — `47` | `raw_comments.csv` | Số lượng phản hồi dưới bình luận gốc (thước đo mức độ kích thích tranh luận). |
+| 7 | `likes` | `int` | `≥ 0` — `1603` | `raw_comments.csv` | Lượt thích bình luận; bình luận càng nhiều tim càng phản ánh quan điểm được đám đông đồng tình. |
+| 8 | `reply_count` | `int` | `≥ 0` — `47` | `raw_comments.csv` | Số lượng phản hồi dưới bình luận gốc (thước đo mức độ kích thích tranh luận). |
 | 9 | `language` | `str` | `"vi"` \| `"en"` — `"vi"` | GĐ 2 (`detect_language()`) | Ngôn ngữ đích đã dùng để định tuyến sang nhánh mô hình Việt hoặc Anh. |
 | 10 | `created_at` | `str` | `YYYY-MM-DD HH:MM:SS` — `"2026-11-28 17:14:12"` | `raw_comments.csv` | Thời điểm đăng bình luận để phân tích diễn biến phản ứng theo thời gian. |
 | 11 | `comment` | `str` | Chuỗi nguyên văn — `"mấy con xhamter này xinh sỉu 😍"` | `raw_comments.csv` | Nguyên văn bình luận gốc chưa bị chỉnh sửa để người đọc đối chiếu trực tiếp. |
@@ -512,21 +512,25 @@ Tệp `final_results.csv` chỉ chứa các **bình luận sạch hợp lệ thu
 
 1. **Cách tính `polarity` / `polarity_vi` và `polarity_confidence_pct`:**
    - **Bước 1 — Tổ hợp Confidence-Weighted Ensemble (`_branch_weight`) & chuẩn hóa tiền hậu xử lý:**
-     Mỗi nhánh mô hình $b$ được nhân trọng số hiệu dụng $w_b = w_{b,0} \cdot \text{clamp}(0.55 + \text{margin}_b,\; 0.35,\; 1.35)$ (với $\text{margin}_b = p_{(1)} - p_{(2)}$) cho từng lớp $c \in \{\text{POS}, \text{NEG}, \text{NEU}\}$:
+     Mỗi nhánh mô hình `b` được nhân trọng số hiệu dụng (với biên `m_b = p_(1) - p_(2)`) cho từng lớp `c ∈ {POS, NEG, NEU}`:
+
+```math
+w_b = w_{b,0} \cdot \text{clamp}(0.55 + m_b,\; 0.35,\; 1.35)
+```
      - **Chế độ `hybrid` — Nhánh Tiếng Việt (`vi`, đủ ngưỡng DL):** trọng số cơ sở `(0.40 PhoBERT, 0.20 ViSoBERT, 0.25 ML_Ensemble_VI, 0.15 Lexicon_VI)`.
      - **Chế độ `hybrid` — Nhánh Tiếng Anh (`en`, đủ ngưỡng DL):** trọng số cơ sở `(0.60 Twitter-RoBERTa, 0.25 ML_Ensemble_EN, 0.15 Lexicon_EN)`.
      - **Chế độ `classical` (hoặc nhánh thiểu số `< min_dl_lang_count`):** trọng số cơ sở `(0.85 ML_Ensemble, 0.15 Lexicon)`.
-     - Sau khi cộng theo $w_b$, phân phối `hybrid_probs` **được chuẩn hóa về tổng $1.0$ trước khi chạy Bước 2** (4 luật hậu xử lý) để mọi hệ số cộng/nhân tác động đồng đều giữa các nhánh.
+     - Sau khi cộng theo $w_b$, phân phối `hybrid_probs` **được chuẩn hóa về tổng `1.0` trước khi chạy Bước 2** (4 luật hậu xử lý) để mọi hệ số cộng/nhân tác động đồng đều giữa các nhánh.
    - **Bước 2 — 4 luật hậu xử lý ngữ cảnh & cảm xúc (theo thứ tự):**
-     1. **Bảo vệ thực thể video & lời khen xúc động:** Nếu khớp `_EMPATHY_OR_PRAISE_PATTERN` và không có phản bác/xúc phạm nặng/mỉa mai → nhân `POS` với `1.30` (nếu trúng thực thể từ `_extract_protected_media_terms`, giữ từ $\ge 3$ ký tự và từ viết hoa toàn bộ $\ge 2$ ký tự) hoặc `1.25`, cộng `+0.10` vào `POS`, nhân `NEG` với `0.65`.
+     1. **Bảo vệ thực thể video & lời khen xúc động:** Nếu khớp `_EMPATHY_OR_PRAISE_PATTERN` và không có phản bác/xúc phạm nặng/mỉa mai → nhân `POS` với `1.30` (nếu trúng thực thể từ `_extract_protected_media_terms`, giữ từ `≥ 3` ký tự và từ viết hoa toàn bộ `≥ 2` ký tự) hoặc `1.25`, cộng `+0.10` vào `POS`, nhân `NEG` với `0.65`.
      2. **Giảm phạt `NEG` giả cho bình luận trêu vui:** Nếu có emoji/cụm cười (`_PLAYFUL_LAUGH_PATTERN`) và không mỉa mai/phản bác/xúc phạm → giảm `NEG` (`×0.70`, `POS×1.15 + 0.04` trên video hài; `×0.80`, `POS×1.10 + 0.03` nếu `NEG < 0.72` ở video thường).
      3. **Nắn ca phản bác/mỉa mai có kiểm tra phủ định:** Nếu `_has_active_pattern(cleaned_text, _DISAGREEMENT_CUE_PATTERN)` kích hoạt và `POS > NEG` → nhân `POS × 0.60`, `NEG × 1.25 + 0.12`.
      4. **Nhất quán `Emotion–Polarity`:** Nếu không phải lời khen xúc động, `emotion_label` thuộc `{Anger, Disgust, Fear}` với `emotion_confidence >= 0.60` và $P_{\text{Lexicon}}(\text{NEG}) \ge 0.55$ → nhân `NEG × 1.25 + 0.08`, nhân `POS × 0.70`.
-   - **Bước 3 — Chuẩn hóa tổng xác suất về $1.0$ và chọn nhãn cuối:**
+   - **Bước 3 — Chuẩn hóa tổng xác suất về `1.0` và chọn nhãn cuối:**
 
-$$
+```math
 P_{\text{final}}(c) = \text{round}\left(\frac{P_{\text{raw}}(c)}{P_{\text{raw}}(\text{POS}) + P_{\text{raw}}(\text{NEG}) + P_{\text{raw}}(\text{NEU})},\; 4\right)
-$$
+```
 
    - `polarity = argmax_c P_final(c)`, ánh xạ qua `LABEL_VI_MAP` (`POS → "Tích cực"`, `NEG → "Tiêu cực"`, `NEU → "Trung tính"`) thành `polarity_vi`.
    - `polarity_confidence_pct = round(P_final(polarity) * 100, 2)`.
@@ -544,9 +548,9 @@ $$
      - `_JOY_CUES` hoặc khen xúc động (khi không xúc phạm thô): `Enjoyment = Enjoyment * 1.25 + 0.08`; ngược lại nếu có cười đùa (không xúc phạm thô): `Enjoyment = Enjoyment * 1.15 + 0.05`
    - **Bước 3 — Chuẩn hóa & xuất kết quả:**
 
-$$
+```math
 P_{\text{emo}}(e) = \text{round}\left(\frac{P_{\text{boosted}}(e)}{\sum_{k \in \text{7 nhãn}} P_{\text{boosted}}(k)},\; 4\right)
-$$
+```
 
    - `emotion = argmax_e P_emo(e)` → ánh xạ `EMOTION_VI_MAP` thành `emotion_vi`; riêng với chế độ Classical trên bình luận `en` có `polarity == "NEU"` và `emo_conf < 0.72` (không có cue cảm xúc mạnh), hạ về `"Other"` với độ tự tin `max(0.50, 1 - emo_conf)`. `emotion_confidence_pct = round(P_emo(emotion) * 100, 2)`.
 
@@ -576,7 +580,7 @@ Tệp `detailed_model_outputs.csv` dùng **tiêu đề 1 dòng `snake_case`** (`
 | 2 | `comment_type` | `str` | `"Bình luận chính"` \| `"Trả lời"` — `"Trả lời"` | GĐ 0 | Phân loại bình luận gốc hay phản hồi. |
 | 3–5 | `comment_id`, `reply_id`, `parent_comment_id` | `str` | Chuỗi 19 chữ số / `""` — `""`, `"7713187942735725333"`, `"7713163557840306962"` | GĐ 0 | Bộ khóa định danh cây hội thoại TikTok. |
 | 6–7 | `username`, `nickname` | `str` | Chuỗi — `"sang18nd"`, `"Nguyễn Trường Sang"` | GĐ 0 | Handle và tên hiển thị trên TikTok. |
-| 8–9 | `likes`, `reply_count` | `int` | $\ge 0$ — `160`, `0` | GĐ 0 | Số lượt tim và phản hồi con. |
+| 8–9 | `likes`, `reply_count` | `int` | `≥ 0` — `160`, `0` | GĐ 0 | Số lượt tim và phản hồi con. |
 | 10 | `language` | `str` | `"vi"` \| `"en"` — `"vi"` | GĐ 2 | Mã ngôn ngữ đã nhận diện. |
 | 11 | `created_at` | `str` | `YYYY-MM-DD HH:MM:SS` — `"2026-11-28 18:49:00"` | GĐ 0 | Thời điểm đăng bình luận. |
 | 12 | `comment` | `str` | Nguyên văn — `"bro có thể đã quá ám ảnh về cái đó à😂"` | GĐ 0 | Chuỗi thô ban đầu từ TikTok. |
@@ -607,21 +611,21 @@ Tệp `detailed_model_outputs.csv` dùng **tiêu đề 1 dòng `snake_case`** (`
    - **Quy trình tạo `cleaned_text` (`clean_comment_text()` + `process_one()`):**
      1. `normalize_tiktok_emojis()`: thay 23 mã chữ dạng `[Cười chảy nước mắt]` → `😂`, `[Khóc]` → `😭`...
      2. Xóa URL (`https://...`, `www....`, `vt.tiktok.com/...`).
-     3. Rút gọn ký tự lặp liên tiếp $\ge 4$ lần về 2 ký tự (regex `(.)\1{3,}` → `\1\1`, ví dụ `"đỉnhhhhh"` → `"đỉnhhh"` — giữ nét biểu cảm nhưng tránh vỡ từ điển).
+     3. Rút gọn ký tự lặp liên tiếp `≥ 4` lần về 2 ký tự (regex `(.)\1{3,}` → `\1\1`, ví dụ `"đỉnhhhhh"` → `"đỉnhhh"` — giữ nét biểu cảm nhưng tránh vỡ từ điển).
      4. Nếu `language == "vi"`: thay thế 38 từ teencode an toàn trong `TEENCODE_MAP` (`ko/k/hk/khum → không`, `dc/đc → được`, `mn → mọi người`, ...; giữ nguyên `"bt"`, `"v"`, `"t"` để tránh thay nhầm từ đa nghĩa).
      5. Cuối cùng ở `process_one()`, xóa `@mention` và gom khoảng trắng thành chuỗi `analysis_clean` (dùng để tạo `cleaned_text`, `segmented_text`, `is_duplicate`, và đối chiếu ngữ cảnh).
    - **Công thức `has_sarcasm_signal`:**
 
-$$
+```math
 \text{has\_sarcasm\_signal} = (\text{has\_laugh} \land \text{has\_neg\_word}) \lor (\text{has\_quote} \land \text{has\_laugh})
-$$
+```
 
-     Trong đó `has_laugh` khớp `[😂🤣😆🤡]|:\)\)+|=+\)+`; `has_neg_word` kiểm 32 từ khóa tiêu cực/cà khịa (`ghét`, `vô duyên`, `cảm lạnh`, `cringe`, `mid`...); `has_quote` khớp cụm từ dài $\ge 4$ ký tự đặt trong `"..."` hoặc `“...”`.
+     Trong đó `has_laugh` khớp `[😂🤣😆🤡]|:\)\)+|=+\)+`; `has_neg_word` kiểm 32 từ khóa tiêu cực/cà khịa (`ghét`, `vô duyên`, `cảm lạnh`, `cringe`, `mid`...); `has_quote` khớp cụm từ dài `≥ 4` ký tự đặt trong `"..."` hoặc `“...”`.
    - **Công thức `needs_audit` (4 điều kiện OR):**
 
-$$
-\text{needs\_audit} = (\text{pred\_visobert} \ne \text{""} \land \text{pred\_phobert} \ne \text{pred\_visobert}) \lor (\text{polarity\_confidence} < 0.65) \lor \text{has\_sarcasm\_signal} \lor \text{extra\_needs\_audit}
-$$
+```math
+\text{needs\_audit} = (\text{pred\_visobert} \ne \text{rỗng} \land \text{pred\_phobert} \ne \text{pred\_visobert}) \lor (\text{polarity\_confidence} < 0.65) \lor \text{has\_sarcasm\_signal} \lor \text{extra\_needs\_audit}
+```
 
 2. **Nhóm Ngữ cảnh Video (`matched_video_terms`, `context_relevance`, `is_on_topic`, `context_alignment`):**
    - **Bước 1 — Trích xuất hồ sơ ngữ cảnh (`_extract_media_context_profile()` từ `media_context.json`):**
@@ -634,27 +638,27 @@ $$
      - Dùng `TfidfVectorizer(token_pattern=r"(?u)\b[\w']{2,}\b", ngram_range=(1, 2), sublinear_tf=True, min_df=1)` biến đổi cùng lúc `[reference_doc, media_text_doc, *valid_docs]`.
      - Tính độ tương đồng Cosine giữa từng bình luận $d_i$ với cả 2 văn bản tham chiếu và lấy giá trị lớn nhất:
 
-$$
+```math
 \text{cos\_sim}_i = \max\Big(\cos(d_i, \text{reference\_doc}),\; \cos(d_i, \text{media\_text\_doc})\Big)
-$$
+```
 
      - Cộng điểm thưởng khớp thực thể/từ khóa video:
 
-$$
+```math
 \text{term\_bonus}_i = \min\Big(0.60,\; 0.25 \times \lvert \text{matched\_video\_terms}_i \rvert\Big)
-$$
+```
 
      - Tính điểm liên quan cuối cùng trong `[0.0, 1.0]`:
 
-$$
+```math
 \text{context\_relevance}_i = \text{round}\Big(\text{clip}(1.8 \times \text{cos\_sim}_i + \text{term\_bonus}_i,\; 0.0,\; 1.0),\; 4\Big)
-$$
+```
 
      - Gắn cờ chủ đề:
 
-$$
+```math
 \text{is\_on\_topic}_i = (\lvert \text{matched\_video\_terms}_i \rvert > 0) \lor (\text{context\_relevance}_i \ge 0.12)
-$$
+```
 
    - **Bước 4 — Phân 9 nhánh `context_alignment` & cờ `extra_needs_audit` (`_compute_context_alignment()`):**
      *(Nếu không có `media_context.json`, trả về `""`, `extra_needs_audit=False`; hệ thống dùng regex `_AGREEMENT_CUE_PATTERN` cho từ đồng tình như `"đúng rồi"`, `"chuẩn"`, `"facts"`, `"agree"` và `_DISAGREEMENT_CUE_PATTERN` cho từ phản bác như `"vô lý"`, `"lấp liếm"`, `"disagree"`, `"nonsense"`, `"fake"`; kiểm tra video có chủ đề tranh luận qua `_CONTROVERSY_MARKERS`.)*
@@ -676,19 +680,19 @@ $$
 3. **Công thức `polarity_score` (`Điểm cực tính liên tục [-1.0, +1.0]` — `compute_polarity_score()`):**
    - **Bước 1 — Tính độ hích cảm xúc (`nudge`) & biên độ tự tin (`margin = p_(1) - p_(2)`):**
 
-$$
+```math
 \text{nudge} = \begin{cases} -0.06 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Anger}, \text{Disgust}\} \land \text{emo\_conf} \ge 0.55 \\ -0.03 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} \in \{\text{Sadness}, \text{Fear}\} \land \text{emo\_conf} \ge 0.60 \\ +0.05 \cdot \text{emo\_conf} & \text{nếu } \text{emotion\_label} = \text{Enjoyment} \land \text{emo\_conf} \ge 0.55 \\ 0.0 & \text{trường hợp còn lại} \end{cases}
-$$
+```
 
    - **Bước 2 — Tính giá trị thô & khóa dải không chồng lấn khớp tuyệt đối với `polarity_label`:**
 
-$$
+```math
 \text{raw} = (\text{score\_POS} - \text{score\_NEG}) \cdot (0.65 + 0.35 \cdot \text{margin}) + \text{nudge}
-$$
+```
 
-$$
+```math
 \text{polarity\_score} = \text{round}\!\left(\begin{cases} \text{clip}(\min(\text{raw},\; -0.16),\; -1.0,\; -0.16) & \text{nếu } \text{polarity\_label} = \text{NEG} \\ \text{clip}(\max(\text{raw},\; +0.16),\; +0.16,\; +1.0) & \text{nếu } \text{polarity\_label} = \text{POS} \\ \text{clip}(\text{raw} \cdot (1.0 - 0.6 \cdot \text{score\_NEU}),\; -0.14,\; +0.14) & \text{nếu } \text{polarity\_label} = \text{NEU} \end{cases},\; 4\right)
-$$
+```
 
    *(Đảm bảo 3 dải điểm tách biệt hoàn toàn: `NEG <= -0.16`, `NEU in [-0.14, +0.14]`, và `POS >= +0.16`.)*
 
@@ -698,21 +702,21 @@ $$
      - 10 mô hình Polarity được chọn siêu tham số qua validation split (`MultinomialNB`, `ComplementNB(norm=False)`, `LogisticRegression`, `RidgeClassifier` + `CalibratedClassifierCV(method="sigmoid")`, `SGDClassifier`, `LinearSVC` + Platt sigmoid, `_NBSVMClassifier`, `Subsampled Calibrated RBF-SVM`, `_SmallBatchSafeRF`, `HistGradientBoosting`) và kết hợp thành **Smart OOF Meta-Ensemble** (`oof_stacking_lr` trên Top-5 tuyến tính/SVM). 6 mô hình Emotion (`ComplementNB`, `LogisticRegression`, `RidgeClassifier`, `LinearSVC`, `NBSVM`, `SGDClassifier`) được tổ hợp qua `_fit_oof_ensemble()` thành **Emotion OOF Meta-Ensemble** (`emotion_ml_label`: `top4_weighted_soft_vote` trên `vi`, `oof_stacking_lr` trên `en`).
    - **Mô hình `BilingualLexiconScorer` (`pred_lexicon`):**
      - Quét từng token trong từ điển `_VI_*_LEXICON` (50 dương / 68 âm) hoặc `_EN_*_LEXICON` (47 dương / 40 âm, kèm chuẩn hóa kéo dài chữ cái như `peakkkk → peakk / peak`).
-     - Nhân hệ số cường độ trong cửa sổ $\pm 2$ từ lân cận: từ tăng mạnh (`quá`, `rất`, `freaking`...) nhân `1.35`; từ giảm nhẹ (`hơi`, `slightly`...) nhân `0.70`.
+     - Nhân hệ số cường độ trong cửa sổ `±2` từ lân cận: từ tăng mạnh (`quá`, `rất`, `freaking`...) nhân `1.35`; từ giảm nhẹ (`hơi`, `slightly`...) nhân `0.70`.
      - Kiểm tra từ phủ định trong cửa sổ `2` từ đứng trước (bỏ qua đảo dấu từ âm nếu câu Việt có cụm leo thang `"chứ không"`, `"chứ ko"`, `"không chỉ"`, `"hơn cả"`):
-       + Với `vi`: từ dương bị phủ định $\rightarrow \text{neg\_sum} += 0.9 \cdot \text{val}$; từ âm bị phủ định $\rightarrow \text{pos\_sum} += 0.4 \cdot \text{val}$.
-       + Với `en`: từ dương bị phủ định (hoặc `"love"` khi có `"no more"`) $\rightarrow \text{neg\_sum} += 0.85 \cdot \text{val}$; từ âm bị phủ định $\rightarrow \text{pos\_sum} += 0.45 \cdot \text{val}$.
+       + Với `vi`: từ dương bị phủ định → $S_{\text{neg}} \leftarrow S_{\text{neg}} + 0.9 \cdot w$; từ âm bị phủ định → $S_{\text{pos}} \leftarrow S_{\text{pos}} + 0.4 \cdot w$.
+       + Với `en`: từ dương bị phủ định (hoặc `"love"` khi có `"no more"`) → $S_{\text{neg}} \leftarrow S_{\text{neg}} + 0.85 \cdot w$; từ âm bị phủ định → $S_{\text{pos}} \leftarrow S_{\text{pos}} + 0.45 \cdot w$.
      - Quy đổi thành phân bố xác suất `{POS, NEG, NEU}` rồi lấy `argmax`:
-       + Nếu $\text{pos\_sum} + \text{neg\_sum} < 0.15$: trả mặc định `{"POS": 0.15, "NEG": 0.15, "NEU": 0.70}`.
+       + Nếu $S_{\text{pos}} + S_{\text{neg}} < 0.15$: trả mặc định `{"POS": 0.15, "NEG": 0.15, "NEU": 0.70}`.
        + Ngược lại:
 
-$$
+```math
 r_{\text{POS}} = e^{\min(6.0,\; 1.15 \cdot \text{pos\_sum})},\quad r_{\text{NEG}} = e^{\min(6.0,\; 1.15 \cdot \text{neg\_sum})},\quad r_{\text{NEU}} = e^{\max(0.0,\; 1.2 - 0.35\lvert\text{pos\_sum}-\text{neg\_sum}\rvert)}
-$$
+```
 
-$$
+```math
 P_{\text{lex}}(c) = \text{round}\left(\frac{r_c}{r_{\text{POS}} + r_{\text{NEG}} + r_{\text{NEU}}},\; 4\right)
-$$
+```
 
    - **Các mô hình Deep Learning Polarity (`pred_phobert`, `pred_visobert`, `pred_roberta`):**
      - Chạy qua `_HFSequenceClassifier` tự thích ứng theo `RuntimeProfile` (CUDA FP16 + sequential offload / MPS / CPU + tùy chọn INT8, `max_length=256`, khử trùng lặp & sắp theo độ dài giảm dần, `torch.inference_mode()`), tính `Softmax(logits)` rồi chọn `argmax`:
@@ -733,7 +737,7 @@ Tệp này tách riêng toàn bộ bình luận không đưa vào phân tích c�
 | 3 | `filter_reason_vi` | `str` | Giải thích tiếng Việt — `"Chỉ gắn thẻ (@tag) bạn bè"` | Lý do thân thiện ánh xạ từ `FILTER_REASON_VI_MAP` (GĐ 2). |
 | 4 | `filter_reason` | `str` | 1 trong 7 mã `FILTERED_*` — `"FILTERED_TAG_FRIEND"` | Mã chuẩn kỹ thuật sinh bởi `_detect_filter_reason()`. |
 | 5 | `language` | `str` | `"vi"` \| `"en"` \| `"other"` — `"en"` | Ngôn ngữ nhận diện trước khi lọc (lưu ý: `@tag` thuần ASCII chưa có dấu Việt tạm nhận `"en"` rồi bị loại bởi tầng `TAG_FRIEND`). |
-| 6 | `likes` | `int` | $\ge 0$ — `3` | Số lượt thích của bình luận bị lọc (giúp rà các bình luận nhiễu có tương tác cao nếu có). |
+| 6 | `likes` | `int` | `≥ 0` — `3` | Số lượt thích của bình luận bị lọc (giúp rà các bình luận nhiễu có tương tác cao nếu có). |
 | 7 | `username` | `str` | Handle TikTok — `"hwngz_2403"` | Tài khoản người viết. |
 | 8 | `nickname` | `str` | Chuỗi hiển thị — `"Nước F Trái K"` | Tên hiển thị người viết. |
 | 9 | `comment_id` | `str` | Chuỗi 19 chữ số — `"7713166801065657108"` | Mã định danh bình luận gốc trên TikTok. |
@@ -742,11 +746,11 @@ Tệp này tách riêng toàn bộ bình luận không đưa vào phân tích c�
 
 1. `FILTERED_EMPTY`: Chuỗi gốc rỗng hoặc chỉ toàn khoảng trắng.
 2. `FILTERED_URL_OR_SYMBOL`: Sau khi xóa URL & `#hashtag`, phần còn lại rỗng, chỉ có chữ số/dấu câu/emoji (`_PURE_PUNCT_OR_EMOJI_PATTERN`), hoặc `cleaned_text` không chứa chữ cái nào.
-3. `FILTERED_TAG_FRIEND`: Bình luận có `@mention` mà sau khi bỏ `@...` và từ gọi bạn bè (`_FRIEND_CALL_WORDS`: `ơi, nè, xem, bro, look...`) không còn từ chữ cái nào; hoặc bắt đầu bằng `@` và phần còn lại $\le 2$ từ không thuộc `_OPINION_OR_EMOTION_MARKERS`.
+3. `FILTERED_TAG_FRIEND`: Bình luận có `@mention` mà sau khi bỏ `@...` và từ gọi bạn bè (`_FRIEND_CALL_WORDS`: `ơi, nè, xem, bro, look...`) không còn từ chữ cái nào; hoặc bắt đầu bằng `@` và phần còn lại `≤ 2` từ không thuộc `_OPINION_OR_EMOTION_MARKERS`.
 4. `FILTERED_SPAM_AD`: Khớp một trong 10 biểu thức quảng cáo/seeding (`_SPAM_AD_PATTERNS`: `"vào shop em"`, `"inbox tư vấn"`, `"nhắn zalo"`, `"tuyển ctv/sỉ"`, `"giỏ hàng góc trái"`, `"săn sale"`, số điện thoại `03/05/07/08/09xxxxxxxx`).
 5. `FILTERED_UNSUPPORTED_LANG`: `detect_language()` trả về `"other"` (ngoài Tiếng Việt và Tiếng Anh).
-6. `FILTERED_MEANINGLESS`: Câu $\le 2$ từ đều nằm trong `_MEANINGLESS_TOKENS` (`fyp`, `xuhuong`, `tem`, `first`, `hóng`, `chấm`, `up`, `ib`...). **Lá chắn thực thể:** Bỏ qua tầng lọc này nếu bình luận nhắc đúng thực thể trọng tâm trong `protected_terms`.
-7. `FILTERED_NAME_ONLY`: Kiểm tra bởi `_is_name_only_comment()`: bình luận $\le 4$ từ, không viết IN HOA toàn bộ (`ALL-CAPS`), không thuộc `protected_terms`, không chứa từ cảm xúc (`_OPINION_OR_EMOTION_MARKERS`), và khi `language == "vi"` có ít nhất 2 từ đều được `underthesea.ner`/`pos_tag` gắn nhãn tên riêng (`PER` hoặc `Np`) với ít nhất 1 từ viết hoa chữ cái đầu.
+6. `FILTERED_MEANINGLESS`: Câu `≤ 2` từ đều nằm trong `_MEANINGLESS_TOKENS` (`fyp`, `xuhuong`, `tem`, `first`, `hóng`, `chấm`, `up`, `ib`...). **Lá chắn thực thể:** Bỏ qua tầng lọc này nếu bình luận nhắc đúng thực thể trọng tâm trong `protected_terms`.
+7. `FILTERED_NAME_ONLY`: Kiểm tra bởi `_is_name_only_comment()`: bình luận `≤ 4` từ, không viết IN HOA toàn bộ (`ALL-CAPS`), không thuộc `protected_terms`, không chứa từ cảm xúc (`_OPINION_OR_EMOTION_MARKERS`), và khi `language == "vi"` có ít nhất 2 từ đều được `underthesea.ner`/`pos_tag` gắn nhãn tên riêng (`PER` hoặc `Np`) với ít nhất 1 từ viết hoa chữ cái đầu.
 
 ---
 
@@ -769,7 +773,7 @@ Tệp này tổng hợp kết quả đối chiếu giữa các tầng **Classica
 | *13* | `agreement_vs_ai_pct` | `float` | `0.00..100.00` — `57.47` *(ẩn nếu tắt Audit)* | Phần trăm trùng nhãn với AI GĐ 4 trên tập đã đối chiếu (dòng `gemma4` tự đối chiếu luôn `100.0`). |
 | *14* | `macro_f1_vs_ai` | `float` | `[0.0, 1.0]` — `0.3774` *(ẩn nếu tắt Audit)* | Trung bình F1 giữa 3 lớp (lấy nhãn AI GĐ 4 làm tham chiếu) — không bị ảo khi dữ liệu lệch về `NEU`. |
 | *15* | `cohen_kappa_vs_ai` | `float` | `[-1.0, 1.0]` — `0.2126` *(ẩn nếu tắt Audit)* | Độ đồng thuận loại trừ yếu tố ngẫu nhiên (theo thang Landis–Koch: `< 0.20` kém/nhẹ, `0.21–0.40` trung bình khá, `0.41–0.60` vừa, `0.61–0.80` tốt, `> 0.80` rất cao). |
-| 13 *(16)* | `inference_time_sec` | `float` | $\ge 0$ (giây) — `6.61` | Thời gian thực thi đo riêng của mô hình/tầng đó (ml cổ điển `~0.001–0.012s`, Transformer `~0.7–3.7s`, AI Audit `~56.3s`). |
+| 13 *(16)* | `inference_time_sec` | `float` | `≥ 0` (giây) — `6.61` | Thời gian thực thi đo riêng của mô hình/tầng đó (ml cổ điển `~0.001–0.012s`, Transformer `~0.7–3.7s`, AI Audit `~56.3s`). |
 
 > **Lưu ý khi đọc dòng `emotion` trong `model_comparison.csv`:** Dòng `dl_emotion` (hoặc `emo_*` khi bật `--full-models`/`classical`) để trống `""` ở các cột `total_comments`, `pos_*`, `neu_*`, `neg_*` vì đây là bài toán **7 cảm xúc**, không có 3 lớp `POS/NEU/NEG`; khi bật Audit, dòng này vẫn có đủ `agreement_vs_ai_pct`, `macro_f1_vs_ai`, `cohen_kappa_vs_ai` (so trên 7 lớp cảm xúc) và `inference_time_sec`.
 
