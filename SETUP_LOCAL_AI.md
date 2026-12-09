@@ -1,8 +1,8 @@
 # Hướng dẫn Cài đặt & Vận hành Local AI Chi tiết (`Gemma 4 E2B` + `hand_env`)
 
 Tài liệu này hướng dẫn từng bước từ máy trắng để thiết lập, kiểm thử và vận hành toàn bộ hệ thống **AI cục bộ (Local AI)** của dự án **Sentiment Analysis TikTok Song ngữ (`vi` / `en`)** trên Windows 10/11:
-- **Mô hình VLM/LLM đa phương thức (`Gemma 4 E2B` — `gemma4-e2b-opt`):** Chạy qua **Docker Ollama** (hoặc Ollama Native), tối ưu cho GPU giới hạn **4 GB VRAM** (như NVIDIA GeForce RTX 3050 Laptop).
-- **Môi trường Python (`hand_env`, Python 3.12):** Chạy **Faster-Whisper**, **PyAV**, **Underthesea**, **Scikit-learn** và tối đa **5 mô hình Transformer (PhoBERT / ViSoBERT / RoBERTa)** trên **CPU + RAM** để không tranh chấp VRAM với Gemma 4.
+- **Mô hình VLM/LLM đa phương thức (`Gemma 4 E2B` — `gemma4-e2b-opt`):** Chạy qua **Docker Ollama** (hoặc Ollama Native), tối ưu cho GPU giới hạn **4 GB VRAM** (như NVIDIA GeForce RTX 3050 Laptop); hỗ trợ tự động dự phòng sang Google Gemini API qua tệp `.env`.
+- **Môi trường Python (`hand_env`, Python 3.12):** Chạy **Faster-Whisper**, **PyAV**, **Underthesea**, **Scikit-learn (Classical ML v4)** và tối đa **5 mô hình Transformer (`PhoBERT` / `ViSoBERT` / `RoBERTa`)**, tự động thích ứng phần cứng đa nền tảng qua `src/runtime_profile.py` (`CUDA FP16 + sequential offload` trên GPU 3–5.99 GB VRAM, `MPS`, hoặc `CPU` với tùy chọn lượng tử hóa INT8 `--cpu-quantize`).
 
 > **Lợi ích khi chạy 100% Local AI:** Không tốn chi phí API đám mây, không gửi video hay dữ liệu bình luận ra bên ngoài, và tận dụng mô hình đa phương thức đọc hiểu đồng thời **khung hình video/ảnh, chữ trên màn hình, lời thoại và văn bản bình luận song ngữ**.
 
@@ -25,22 +25,29 @@ Tài liệu này hướng dẫn từng bước từ máy trắng để thiết l
 
 ### Toàn bộ các mô hình chạy cục bộ trong dự án
 
-| Giai đoạn | Thành phần / Mã mô hình | Vai trò trong Pipeline | Thiết bị chạy | Vị trí lưu trữ cục bộ |
+| Giai đoạn | Thành phần / Mã mô hình | Luồng dữ liệu (`Đầu vào → Đầu ra`) | Thiết bị chạy | Vị trí lưu trữ cục bộ |
 | :--- | :--- | :--- | :--- | :--- |
-| **Giai đoạn 1** (AI Đầu vào) | `gemma4-e2b-opt` (build từ `gemma4:e2b`) | Đọc tối đa 8 khung hình (`768px`, JPEG `90%`, tự động 2-pass cho slideshow dài) + caption + transcript, xuất JSON ngữ cảnh 11 trường (`temperature=0.1`) | **GPU (4 GB VRAM)** | `AI_Local/gemma4-e2b/ollama_models/` (~4.27 GB) |
-| **Giai đoạn 1** (ASR) | `Faster-Whisper` (`small`, `int8`) + `PyAV` | Tách luồng âm thanh 16 kHz mono trong RAM (không cần FFmpeg) & chép lời tự nhận diện `vi` / `en` (`vad_filter=True`, `beam_size=5`) | **CPU + RAM** | Cache HuggingFace (`%USERPROFILE%\.cache\huggingface` hoặc `HF_HOME`) |
-| **Giai đoạn 3A** (ML cổ điển) | `5 họ Classical ML v3` (mặc định 5 đại diện + Smart Meta-Ensemble; `--full-models` chạy đủ 10+1 Polarity & 6+1 Emotion; Word+Char TF-IDF + 15 Social Features) | Huấn luyện & suy luận song ngữ từ `h-i-e-u/vietnamese-SA-dataset`, `ura-hcmut/UIT-VSMEC`, `cardiffnlp/tweeteval` và `dair-ai/emotion` | **CPU + RAM** | `models/classical_ml/vi/` (~179 MB) & `models/classical_ml/en/` (~223 MB) (`.joblib`) |
-| **Giai đoạn 3B** (DL Tiếng Việt) | `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion` | Tải lười (chỉ nạp khi có comment `vi`), suy luận cực tính 3 lớp & cảm xúc 7 cung bậc (`batch_size=32`, `max_length=256`) | **CPU + RAM** | Cache HuggingFace |
-| **Giai đoạn 3B** (DL Tiếng Anh) | `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base` | Tải lười (chỉ nạp khi có comment `en`), suy luận cực tính 3 lớp & cảm xúc 7 cung bậc | **CPU + RAM** | Cache HuggingFace |
-| **Giai đoạn 4** (AI Đầu ra) | `gemma4-e2b-opt` *(tự fallback Google Gemini API nếu Ollama tắt)* | Thẩm định độc lập theo lô (`batch_size=8` với Local Ollama hoặc `20` với Google Gemini API; `temperature=0.1`), phát hiện mỉa mai (`sarcasm`) & viết đánh giá tổng kết | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` |
+| **Giai đoạn 0** (Chuẩn bị dữ liệu) | `yt-dlp` + `Playwright` (`msedge` / `chrome`) | Link TikTok (hoặc thư mục cục bộ) → `video.mp4` / `images/`, `metadata.json`, `raw_comments.csv` | **CPU + Trình duyệt** | `data/<post_id>/` & `.browser_profile/tiktok_edge` |
+| **Giai đoạn 1** (AI Đầu vào) | `gemma4-e2b-opt` (từ `gemma4:e2b`, fallback Google Gemini API) | Tối đa 8 khung hình `768px` + `caption` + transcript Whisper → `media_context.json` (17 trường) | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` (~4.27 GB) & `data/<post_id>/media_context.json` |
+| **Giai đoạn 1** (ASR) | `Faster-Whisper` (`small`) + `PyAV` | Luồng audio từ `video.mp4` (`16 kHz mono`) → lời thoại kèm mốc thời gian `[MM:SS-MM:SS]` | **CUDA (`int8_float16`)** hoặc **CPU (`int8`)** theo `RuntimeProfile` | Cache HuggingFace (`%USERPROFILE%\.cache\huggingface` hoặc `HF_HOME`) |
+| **Giai đoạn 2** (NLP & Lọc nhiễu) | `underthesea` + Bộ lọc 7 tầng + `TF-IDF` ngữ cảnh | `raw_comments.csv` + `media_context.json` → tập hợp lệ (`vi`/`en` có `is_on_topic`) + nhánh nhiễu | **CPU + RAM** | Chạy trực tiếp trong bộ nhớ |
+| **Giai đoạn 3A** (ML cổ điển v4) | **Classical ML v4** (**4 họ thuật toán**; Core Top-5 `LR`/`Ridge`/`SGD`/`LinearSVC`/`NBSVM` + `ml_ensemble`; `--full-models` đủ 10+1 & 6+1) | Tập hợp lệ `vi`/`en` → xác suất `POS/NEU/NEG` & nhãn mô hình ML + Từ điển song ngữ (xem [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md)) | **CPU + RAM** | `models/classical_ml/vi/` (~101.6 MB) & `models/classical_ml/en/` (~134.3 MB) |
+| **Giai đoạn 3B** (DL Tiếng Việt) | `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion` | Tập `vi` ($\ge 5$ câu) → xác suất cực tính & 7 cung bậc cảm xúc (`max_length=256`) | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
+| **Giai đoạn 3B** (DL Tiếng Anh) | `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base` | Tập `en` ($\ge 5$ câu) → xác suất cực tính & 7 cung bậc cảm xúc | **CUDA FP16 + sequential offload** / **MPS** / **CPU (INT8)** theo `RuntimeProfile` | Cache HuggingFace |
+| **Giai đoạn 4** (AI Đầu ra — Tắt mặc định) | `gemma4-e2b-opt` *(tự fallback Google Gemini API nếu Ollama tắt)* | Kết quả GĐ 3 + `media_context.json` → `ai_*` (giữ nguyên GĐ 3), `model_comparison`, `ai_audit_verdict` | **GPU (4 GB VRAM)** *(hoặc Google API)* | `AI_Local/gemma4-e2b/ollama_models/` & `data/<post_id>/audit_cache.json` |
+| **Giai đoạn 5** (Xuất & Trực quan hóa) | `_export_outputs()` + `visualization.py` + `report_html.py` | Toàn bộ dữ liệu `GĐ 0 → GĐ 4` → `report.html`, 4 CSV, `report.json`, 2–3 PNG Dashboard | **CPU + RAM** | `outputs/<run_name>/` |
 
-### Chu kỳ luân chuyển tài nguyên GPU 4 GB ↔ CPU/RAM
+*(Xem giải phẫu chi tiết từng giai đoạn & từ điển toàn bộ tệp đầu vào/đầu ra tại [ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md).)*
+
+### Chu kỳ luân chuyển tài nguyên GPU 4 GB ↔ CPU/RAM (`RuntimeProfile`)
 
 ```mermaid
 flowchart LR
-    S1["Pha 1 - Giai đoạn 1<br/>Nạp gemma4-e2b-opt lên GPU 4 GB<br/>Song song Faster-Whisper int8 trên CPU"] --> UNLOAD["Xả VRAM tự động<br/>unload_ollama_model() gửi keep_alive=0<br/>tới /api/chat"]
-    UNLOAD --> S23["Pha 2 - Giai đoạn 2 & 3<br/>100% CPU + RAM: underthesea, TF-IDF,<br/>Classical ML .joblib & tối đa 5 Transformer"]
-    S23 --> S4["Pha 3 - Giai đoạn 4<br/>Nạp lại gemma4-e2b-opt lên GPU 4 GB<br/>Thẩm định từng lô 8 bình luận & tổng kết"]
+    S0["Giai đoạn 0 - Chuẩn bị dữ liệu<br/>yt-dlp + Playwright Edge (.browser_profile)"] --> S1["Pha 1 - Giai đoạn 1<br/>Nạp gemma4-e2b-opt lên GPU 4 GB (hoặc Gemini API)<br/>Faster-Whisper int8_float16/int8"]
+    S1 --> UNLOAD["Xả VRAM & RAM tự động<br/>unload_ollama_model(keep_alive=0) + unload_whisper_model()"]
+    UNLOAD --> S23["Pha 2 - Giai đoạn 2 & 3<br/>CPU: underthesea + Classical ML v4 (.joblib)<br/>GPU (FP16 sequential offload) hoặc CPU/INT8: Transformer"]
+    S23 --> S4["Pha 3 - Giai đoạn 4 (Tùy chọn --ai-audit)<br/>Nạp lại gemma4-e2b-opt (hoặc đọc audit_cache.json)<br/>Đối chiếu lô 8–20 câu"]
+    S4 --> S5["Giai đoạn 5<br/>Xuất 8 tệp tự động (+ dashboard.png)"]
 ```
 
 ---
@@ -61,7 +68,7 @@ flowchart LR
 - Image Docker `ollama/ollama:latest` + tầng WSL2 Docker: **~4–6 GB**.
 - Trọng số `gemma4:e2b` trong `AI_Local/gemma4-e2b/ollama_models/`: **~4.27 GB** (gồm 3 blob chính ~3.34 GB + ~941 MB + ~93 MB; tạo `gemma4-e2b-opt` dùng chung blob nên hầu như không tăng dung lượng).
 - Bộ thư viện `hand_env` (`torch`, `transformers`, `opencv-python`, `playwright`, `faster-whisper`...): **~3–4 GB**.
-- Cache `Faster-Whisper small`, 5 mô hình HuggingFace và `models/classical_ml/` (`vi/` ~179 MB + `en/` ~223 MB ≈ ~400 MB): **~3.5–4.5 GB**.
+- Cache `Faster-Whisper small`, 5 mô hình HuggingFace và bộ cache tách lớp v4 `models/classical_ml/` (`vi/` gồm `polarity_core.joblib` ~14.6 MB + `polarity_extended.joblib` ~71.1 MB + `emotion_ml_model.joblib` ~15.9 MB; `en/` gồm `polarity_core.joblib` ~16.0 MB + `polarity_extended.joblib` ~86.6 MB + `emotion_ml_model.joblib` ~31.7 MB — tổng ~236 MB): **~3.5–4.5 GB**.
 - Báo cáo tương tác `report.html` do `src/report_html.py` sinh ra hoạt động **100% offline** (không cần tải thư viện ngoài từ CDN).
 
 ---
@@ -337,7 +344,7 @@ pip install -r requirements.txt
 
 **Lưu ý về các gói thư viện trong `requirements.txt` (24 gói):**
 - `python-dotenv>=1.0.0`: Đọc và hot-reload tệp `.env` phục vụ Google Gemini API Fallback trong Jupyter/CLI (`llm_client.py` cũng có parser nội bộ dự phòng nếu thiếu gói này).
-- `scipy>=1.11.0`: Cung cấp cấu trúc ma trận thưa (`scipy.sparse`) để ghép nối Word TF-IDF, Char-WB TF-IDF và 15 Social Features trong Classical ML v3.
+- `scipy>=1.11.0`: Cung cấp cấu trúc ma trận thưa (`scipy.sparse`) để ghép nối Word TF-IDF, Char-WB TF-IDF và 15 Social Features trong Classical ML v4 (chi tiết toán học xem tại [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md)).
 - `hf_xet>=1.8.0`: Tăng tốc tải trọng số mô hình HuggingFace qua giao thức Xet Storage (giảm thời gian tải lần đầu cho `PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `Faster-Whisper`).
 - `transformers>=4.41.0,<5.0.0` và `huggingface-hub>=0.34.0,<1.0.0` đã được ghim tương thích cho `PhoBERT`, `ViSoBERT` và `Twitter-RoBERTa`.
 - Dự án cố tình **không** sử dụng `datasets` / `pyarrow` trong `src/models/classical_ml.py` để tránh lỗi Windows Application Control chặn file DLL `pyarrow._fs`. Không cần cài thêm `pyarrow`.
@@ -363,8 +370,9 @@ conda activate hand_env
 playwright install msedge
 ```
 
-**Lưu ý về phiên đăng nhập lâu dài tại `.browser_profile/tiktok_edge`:**
-- **Lưu phiên tự động (`DEFAULT_BROWSER_PROFILE_DIR`):** Mặc định cả CLI lẫn `main.ipynb` (`CRAWL_USE_PERSISTENT_PROFILE = True`) đều chạy Edge với persistent context lưu tại `.browser_profile/tiktok_edge`. Khi bạn đăng nhập TikTok hoặc vượt CAPTCHA một lần, cookie và phiên đăng nhập được giữ lại cho các lần crawl sau, giúp hạn chế popup bắt đăng nhập và tăng độ ổn định khi mở rộng bình luận/reply (đồng thời `_dismiss_tiktok_login_modal()` tự đóng modal đăng nhập nếu xuất hiện).
+**Lưu ý về phiên đăng nhập lâu dài tại `.browser_profile/tiktok_edge` & cơ chế crawl bền vững:**
+- **Lưu phiên tự động & tách theo kênh (`DEFAULT_BROWSER_PROFILE_DIR` / `_resolve_channel_profile_dir()`):** Mặc định cả CLI lẫn `main.ipynb` (`CRAWL_USE_PERSISTENT_PROFILE = True`) đều chạy Edge với persistent context tại `.browser_profile/tiktok_edge` (tự tách thư mục profile riêng theo từng kênh trình duyệt Edge/Chrome/Chromium để tránh xung đột khóa/token). Khi bạn đăng nhập TikTok hoặc vượt CAPTCHA một lần, cookie và phiên đăng nhập được giữ lại cho các lần crawl sau, hạn chế popup bắt đăng nhập.
+- **Tương tác DOM & chống rate-limit:** Trình thu thập tự động đóng modal đăng nhập (`_dismiss_tiktok_login_modal()`), tự bấm mở khung bình luận nếu DOM chưa hiển thị (`_try_open_comments_panel()`), phát hiện CAPTCHA/login chặn (`_has_blocking_captcha_or_login()`), và áp dụng nhịp chờ cuộn tự nhiên `0.85–1.35s` để tôn trọng rate-limit của TikTok.
 - **Bảo mật Git:** Thư mục `.browser_profile/` đã được khai báo trong `.gitignore` nên cookie và dữ liệu phiên trình duyệt không bị đẩy lên repository.
 - **Tắt lưu phiên hoặc đổi profile:** Nếu muốn chạy phiên ẩn danh tạm thời không dùng cookie đã lưu, truyền `--no-browser-profile` trên CLI (hoặc đặt `CRAWL_USE_PERSISTENT_PROFILE = False` trong `main.ipynb`). Nếu muốn tách riêng nhiều tài khoản/hồ sơ, truyền `--browser-profile ".browser_profile/ten_khac"`.
 - **Xử lý khóa profile / đăng xuất:** Không mở đồng thời hai phiên Playwright dùng chung một thư mục `.browser_profile/tiktok_edge`. Nếu muốn xóa phiên đăng nhập cũ để đăng nhập lại từ đầu, đóng hết cửa sổ Edge do Playwright mở rồi xóa thư mục `.browser_profile/tiktok_edge`.
@@ -387,12 +395,12 @@ Mặc định, `transformers`, `huggingface_hub` và `faster-whisper` lưu cache
 
 Ở lần chạy `main.ipynb` hoặc `python -m src.pipeline` đầu tiên (khi có mạng Internet), hệ thống tự động tải và cache cục bộ các thành phần sau (những lần sau tái sử dụng trực tiếp):
 1. **Faster-Whisper (`small`, CPU `int8`):** Bóc tách lời thoại đa ngôn ngữ từ video (`enable_audio=True`).
-2. **Bộ mô hình ML cổ điển (`models/classical_ml/vi/` & `en/`):** Tải dữ liệu công khai qua `huggingface_hub` (`h-i-e-u/vietnamese-SA-dataset`, `ura-hcmut/UIT-VSMEC`, `dair-ai/emotion`) và GitHub raw (`cardiffnlp/tweeteval`), huấn luyện 5 họ Classical ML v3 (10+1 Polarity & 6+1 Emotion), lưu `polarity_models.joblib`, `emotion_ml_model.joblib` và `benchmark_metrics.json`. Khi chạy phân tích video bình thường, hệ thống mặc định chỉ suy luận **5 đại diện cho 5 họ + Smart Meta-Ensemble** (`--full-models` để chạy đủ 10+1). Bạn có thể huấn luyện hoặc đồng bộ lại cache độc lập bất kỳ lúc nào bằng:
+2. **Bộ mô hình Classical ML v4 (`models/classical_ml/vi/` & `en/`):** Tải dữ liệu công khai qua `huggingface_hub` (`h-i-e-u/vietnamese-SA-dataset`, `ura-hcmut/UIT-VSMEC`, `dair-ai/emotion`) và GitHub raw (`cardiffnlp/tweeteval`), huấn luyện **4 họ thuật toán chuẩn** (**10+1 Polarity** & **6+1 Emotion**) và lưu cache tách lớp v4 gồm `polarity_core.joblib` (~14.6–16.0 MB, nạp `< 0.5s`), `polarity_extended.joblib` (chứa `Shared TruncatedSVD(96)`), `emotion_ml_model.joblib` và `benchmark_metrics.json`. Khi chạy mặc định (`full_models=False`), hệ thống chỉ nạp `polarity_core.joblib` để suy luận **Core Top-5 (`LR`, `Ridge`, `SGD`, `LinearSVC`, `NBSVM`) + `ml_ensemble`** (bật `--full-models` để nạp thêm phần mở rộng). Bạn có thể huấn luyện hoặc đồng bộ lại cache độc lập bất kỳ lúc nào bằng:
    ```powershell
    python -m src.models.classical_ml --lang vi en --retrain
    # Hoặc thêm --no-tune để huấn luyện nhanh bằng siêu tham số mặc định
    ```
-3. **Bộ mô hình Transformer (CPU, tải lười theo ngôn ngữ xuất hiện trong bình luận):**
+3. **Bộ mô hình Transformer (`RuntimeProfile` tự thích ứng CUDA/MPS/CPU, tải lười theo ngôn ngữ có $\ge$ `min_dl_lang_count` = 5 bình luận):**
    - Nhánh `vi`: `5CD-AI/Vietnamese-Sentiment-visobert`, `wonrax/phobert-base-vietnamese-sentiment`, `visolex/phobert-emotion`.
    - Nhánh `en`: `cardiffnlp/twitter-roberta-base-sentiment-latest`, `j-hartmann/emotion-english-distilroberta-base`.
 
@@ -444,8 +452,8 @@ cd E:\A\Sentiment-Analysis
 python -m src.pipeline --input-dir data/<post_id> --engine classical --skip-media --output outputs/smoke_test
 ```
 
-*Đạt yêu cầu:* Lệnh chạy xong không lỗi, CLI in bảng `TIẾN TRÌNH 4 GIAI ĐOẠN` và xuất đủ **8 tệp tự động** trong `outputs/smoke_test/`:
-`report.html` (mở trực tiếp bằng trình duyệt để xem luồng pipeline, 5 họ mô hình và Comment X-Ray), `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png` (và tệp thứ 9 `dashboard.png` nếu truyền thêm `--save-chart outputs/smoke_test/dashboard.png` hoặc gọi `plot_sentiment_dashboard()`).
+*Đạt yêu cầu:* Lệnh chạy xong không lỗi, CLI in bảng `TIẾN TRÌNH PIPELINE` gồm **6 mốc (`GĐ 0 — Chuẩn bị dữ liệu` → `GĐ 5`)** và xuất đủ **8 tệp tự động** trong `outputs/smoke_test/`:
+`report.html` (mở trực tiếp bằng trình duyệt để xem 4 khu vực: Tổng quan Khán giả, Tiêu biểu & Từ khóa, Comment X-Ray và Kiến trúc 3 Tầng & Pipeline), `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png` (và tệp thứ 9 `dashboard.png` nếu truyền thêm `--save-chart outputs/smoke_test/dashboard.png` hoặc gọi `plot_sentiment_dashboard()`).
 
 ### Lệnh xả sạch VRAM thủ công (khi cần nhường GPU ngay lập tức)
 ```powershell
@@ -461,13 +469,13 @@ Sau khi chạy lệnh trên, kiểm tra lại `docker exec -it gemma4-e2b ollama
 
 | Nhóm phần cứng | Cấu hình Docker / `Modelfile` | Tham số chạy Pipeline (`src.pipeline`) |
 | :--- | :--- | :--- |
-| **GPU NVIDIA 4 GB VRAM** *(Mặc định dự án)* | Giữ nguyên `docker-compose.yml` (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`) và `Modelfile` (`num_ctx 16384`, `num_gpu 99`). | Giữ `--device cpu` (Giai đoạn 3 chạy CPU để không tranh VRAM với Gemma 4); `unload_ollama_after_stage1=True`. |
-| **GPU NVIDIA 6–8 GB+ VRAM** | Có thể tăng `num_ctx` trong `Modelfile` lên `24576` hoặc `32768` nếu video dài, hoặc giữ `16384` để phản hồi nhanh. | Giữ `--device cpu` (khuyên dùng, ổn định nhất) hoặc thử `--device cuda` cho các mô hình Transformer Giai đoạn 3 khi `unload_ollama_after_stage1=True`. |
-| **Chỉ CPU (Không có GPU NVIDIA)** | Xóa toàn bộ khối `deploy:` trong `docker-compose.yml`; trong `Modelfile` đổi thành `PARAMETER num_gpu 0` và giảm `PARAMETER num_ctx 8192` để tiết kiệm RAM. | Truyền `--audit-limit 20` (thẩm định 20 bình luận ưu tiên thay vì 100%) hoặc `--skip-audit` để tránh chờ lâu khi chấm bằng CPU. |
+| **GPU NVIDIA 4 GB VRAM** *(Mặc định dự án)* | Giữ nguyên `docker-compose.yml` (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`) và `Modelfile` (`num_ctx 16384`, `num_gpu 99`). | Dùng **`--device auto`** (mặc định): sau khi `unload_ollama_after_stage1=True` xả Ollama, `RuntimeProfile` tự bật **`CUDA FP16 + sequential offload`** (`batch_size=32`) cho các Transformer GĐ 3 và dùng `int8_float16` cho Whisper. |
+| **GPU NVIDIA 6–8 GB+ VRAM** | Có thể tăng `num_ctx` trong `Modelfile` lên `24576` hoặc `32768` nếu video dài, hoặc giữ `16384` để phản hồi nhanh. | Giữ **`--device auto`**: `RuntimeProfile` giữ thẳng các Transformer trên CUDA FP16 (`batch_size=64`, không cần sequential offload) và Whisper chạy `cuda / float16`. |
+| **Chỉ CPU (Không có GPU NVIDIA)** | Xóa toàn bộ khối `deploy:` trong `docker-compose.yml`; trong `Modelfile` đổi thành `PARAMETER num_gpu 0` và giảm `PARAMETER num_ctx 8192` để tiết kiệm RAM. | `RuntimeProfile` tự chạy CPU (`--device auto`); có thể bật `--cpu-quantize` (hoặc `--device cpu_int8`) để lượng tử hóa INT8 cho Transformer, và truyền `--audit-limit 20` hoặc giữ GĐ 4 tắt. |
 
 ### 5.2. Chạy bằng `main.ipynb` & Bảng tham số CLI (`python -m src.pipeline`)
 
-- **Chạy giao diện Notebook:** Mở `main.ipynb`, chọn kernel `hand_env`, chạy Cell 1 để chọn tương tác (hoặc gán cứng): nguồn đầu vào (`1. Link TikTok` / `2. Thư mục đã chuẩn bị sẵn`), chế độ Giai đoạn 3 (`ENGINE_MODE`: `1. classical` / `2. hybrid`), phạm vi mô hình (`FULL_MODELS = False` mặc định 5 đại diện + Ensemble, hoặc `True` đủ 10+1), và tùy chọn thẩm định Giai đoạn 4 (`RUN_AI_AUDIT` mặc định hỏi `N`, `AUDIT_SCOPE` mặc định `"uncertain"`), cùng các cấu hình mặc định `MAX_COMMENTS = 500`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`; sau đó chạy lần lượt các cell còn lại để xem bảng tiến trình, link mở `report.html` và 2 biểu đồ `dashboard_overview.png`, `dashboard_models.png`.
+- **Chạy giao diện Notebook:** Mở `main.ipynb`, chọn kernel `hand_env`, chạy Cell 1 để chọn tương tác (hoặc gán cứng): nguồn đầu vào (`1. Link TikTok` — Giai đoạn 0 Chuẩn bị dữ liệu / `2. Thư mục đã chuẩn bị sẵn`), chế độ Giai đoạn 3 (`ENGINE_MODE`: `1. classical` / `2. hybrid`), phạm vi mô hình (`FULL_MODELS = False` mặc định Core Top-5 + `ml_ensemble`, hoặc `True` đủ 10+1), cấu hình phần cứng & cache (`DEVICE = "auto"`, `MIN_DL_LANG_COUNT = 5`, `CPU_QUANTIZE = False`, `USE_AUDIT_CACHE = True`), và tùy chọn đối chiếu Giai đoạn 4 (`RUN_AI_AUDIT` mặc định hỏi `N`, `AUDIT_SCOPE` mặc định `"uncertain"`), cùng `MAX_COMMENTS = 500`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`; sau đó chạy tiếp để xem bảng tiến trình, link mở `report.html` và 2 biểu đồ `dashboard_overview.png`, `dashboard_models.png`.
 - **Chạy bằng dòng lệnh CLI:**
   ```powershell
   conda activate hand_env
@@ -481,22 +489,25 @@ Sau khi chạy lệnh trên, kiểm tra lại `docker exec -it gemma4-e2b ollama
 | :--- | :--- | :--- |
 | `--url` | `None` | Link video hoặc Photo Mode TikTok cần tải & thu thập bình luận. |
 | `--input-dir` | `None` | Thư mục cục bộ chứa sẵn file comment/media/`media_context.json` (vd: `data/<post_id>`). |
-| `--prepare-only` | `False` | Chỉ chạy bước chuẩn bị dữ liệu vào `data/<post_id>/` rồi dừng. |
+| `--prepare-only` | `False` | Chỉ chạy **Giai đoạn 0 — Chuẩn bị dữ liệu** (lưu media, comments, `media_context.json` vào `data/<post_id>/`) rồi dừng. |
 | `--skip-media` | `False` | Bỏ qua Giai đoạn 1 (không chạy Gemma 4 đọc video/ảnh). |
 | `--reanalyze-media` | `False` | Buộc chạy lại Gemma 4 + Whisper ngay cả khi đã có sẵn `media_context.json`. |
-| `--engine` | `hybrid` | Chế độ Giai đoạn 3: `1`/`classical` (ML truyền thống v3, 0% DL) hoặc `2`/`hybrid` (ML v3 + DL). |
-| `--full-models` | `False` | Chạy và xuất đủ cả 10+1 mô hình Classical ML (mặc định tắt: chỉ chạy 5 đại diện cho 5 họ ML + Ensemble và bỏ qua ML Emotion ở chế độ `hybrid`). |
-| `--retrain-ml` | `False` | Huấn luyện lại cụm mô hình Classical ML v3 (`vi` & `en`) trước khi chạy. |
+| `--engine` | `hybrid` | Chế độ Giai đoạn 3: `1`/`classical` (Classical ML v4 + Từ điển & Luật, 0% DL) hoặc `2`/`hybrid` (Kiến trúc 3 tầng: DL + Classical ML Ensemble v4 + Từ điển & Luật). |
+| `--full-models` | `False` | Nạp thêm `polarity_extended.joblib` & `emotion_ml_model.joblib` để chạy đủ **10+1 Polarity & 6+1 Emotion** (mặc định tắt: chỉ chạy Core Top-5 + `ml_ensemble` từ `polarity_core.joblib`). |
+| `--retrain-ml` | `False` | Huấn luyện lại cụm mô hình Classical ML v4 (`vi` & `en`) trước khi chạy. |
 | `--ollama-url` | `http://localhost:11434` | Địa chỉ API Ollama (hoặc đọc `OLLAMA_URL` từ `.env`; đổi nếu chạy Ollama trên máy khác trong LAN). |
 | `--ollama-model` | `gemma4-e2b-opt` | Tên model Ollama dùng ở Giai đoạn 1 và Giai đoạn 4 (hoặc đọc `OLLAMA_MODEL` từ `.env`). |
 | `--gemini-model` | `None` (`gemini-2.5-flash`) | Tên model Google Gemini dự phòng khi Ollama tắt (ưu tiên đọc `GEMINI_MODEL` từ `.env` nếu không truyền cờ). |
 | `--env-file` | `None` (tự tìm `.env`) | Đường dẫn tới tệp `.env` chứa `GEMINI_API_KEY` và cấu hình fallback (mặc định tìm `.env` ở thư mục hiện tại hoặc gốc dự án). |
 | `--whisper-model` | `small` | Kích thước Faster-Whisper (`tiny`, `base`, `small`, `medium`). Dùng `tiny` hoặc `base` nếu RAM hạn chế. |
 | `--no-audio` | `False` | Bỏ qua tách âm thanh & Whisper ở Giai đoạn 1. |
-| `--device` | `cpu` | Thiết bị chạy Transformer ở Giai đoạn 3 (`cpu`, `cuda`, `auto`). |
-| `--ai-audit` / `--no-ai-audit` | `False` (tắt) | Bật hoặc tắt Giai đoạn 4 (dùng Gemma 4 E2B hoặc Gemini API fallback thẩm định & đối chiếu mô hình; `--skip-audit` là bí danh của `--no-ai-audit`). |
+| `--device` | `auto` | Thiết bị chạy Transformer ở Giai đoạn 3 (`auto`, `cuda`, `mps`, `cpu`, `cpu_int8`) — mặc định `auto` để `RuntimeProfile` tự tối ưu theo phần cứng. |
+| `--cpu-quantize` | `False` | Bật lượng tử hóa động INT8 cho mô hình Transformer khi chạy trên CPU. |
+| `--min-dl-lang-count` | `5` | Ngưỡng số bình luận tối thiểu cho mỗi ngôn ngữ (`vi`/`en`) để kích hoạt Deep Learning (nhánh ít hơn tự lùi về Classical ML + `emo_ensemble`). |
+| `--ai-audit` / `--no-ai-audit` | `False` (tắt) | Bật hoặc tắt Giai đoạn 4 (dùng Gemma 4 E2B hoặc Gemini API fallback đối chiếu độc lập; `--skip-audit` là bí danh của `--no-ai-audit`). |
 | `--audit-scope` | `uncertain` | Phạm vi Giai đoạn 4: `uncertain` (mặc định — lọc thông minh các ca bất đồng/mỉa mai/top like qua `_select_smart_audit_indices()`) hoặc `all` (toàn bộ bình luận hợp lệ). |
 | `--audit-limit` | `None` | Giới hạn số bình luận gửi AI thẩm định ở Giai đoạn 4 (`None` = chấm 100% tập đã chọn). |
+| `--no-audit-cache` | `False` | Tắt đọc/ghi cache thẩm định AI (`data/<post_id>/audit_cache.json`), buộc gọi lại AI từ đầu. |
 | `--max-comments` | `500` | Số bình luận tối đa thu thập qua Playwright Edge (gồm cả reply nếu bật). |
 | `--no-replies` / `--max-replies-per-comment` | `False` / `3` | Tắt thu thập bình luận trả lời (reply), hoặc giới hạn số reply tối đa dưới mỗi bình luận chính (mặc định `3`). |
 | `--browser-profile` / `--no-browser-profile` | `.browser_profile/tiktok_edge` | Tùy chỉnh thư mục lưu cookie/phiên trình duyệt Edge khi crawl, hoặc dùng `--no-browser-profile` để chạy phiên tạm không lưu cookie. |
@@ -546,4 +557,4 @@ docker exec -it gemma4-e2b ollama create gemma4-e2b-opt -f /Modelfile
 | 10 | Lỗi liên quan tới thiếu `ffmpeg` khi tải video TikTok | Máy Windows chưa cài FFmpeg toàn cục. | Không cần cài thủ công: `src/ingestion/tiktok_collector.py` tự kiểm tra `shutil.which("ffmpeg")` và chuyển sang tải MP4 ghép sẵn (`b[ext=mp4]/best[ext=mp4]/b`), đồng thời `MediaAnalyzer` dùng **PyAV** (`av`) để tách âm thanh trực tiếp. |
 | 11 | Chính sách bảo mật Windows chặn DLL `pyarrow._fs` | Windows Application Control chặn file nhị phân của `pyarrow`. | Dự án đã loại bỏ hoàn toàn phụ thuộc `datasets` / `pyarrow` khỏi `src/models/classical_ml.py` và tải trực tiếp CSV/TXT qua `huggingface_hub` và `requests`. Không cài lại `pyarrow`. |
 | 12 | Ổ đĩa `C:` bị đầy sau khi chạy Pipeline lần đầu | Thư mục cache mặc định của HuggingFace (`%USERPROFILE%\.cache\huggingface`) và Docker/WSL2 nằm ở ổ `C:`. | Thiết lập biến môi trường `HF_HOME=E:\A\Sentiment-Analysis\.hf_cache` (Mục 3.4) và cấu hình `Docker Desktop → Settings → Resources → Disk image location` chuyển sang ổ đĩa còn nhiều dung lượng trống. |
-| 13 | Đang chạy offline nhưng hệ thống tự tải lại dataset `huggingface.co` (lỗi mạng `NameResolutionError`) | Tệp `.joblib` trong `models/classical_ml/{vi,en}/` đang ở phiên bản cũ hoặc thiếu `schema_version = 3` (hoặc thiếu file `benchmark_metrics.json`), khiến `load_or_train()` tự chuyển sang retrain lại từ đầu. | Khi có mạng Internet, chạy `python -m src.models.classical_ml --lang vi en --retrain` (hoặc `--lang en --retrain` nếu chỉ lệch nhánh `en`) để đồng bộ trọn bộ `.joblib` + `benchmark_metrics.json` lên đúng `schema_version = 3`. |
+| 13 | Đang chạy offline nhưng hệ thống tự tải lại dataset `huggingface.co` (lỗi mạng `NameResolutionError`) | Tệp `.joblib` trong `models/classical_ml/{vi,en}/` đang ở phiên bản cũ hoặc thiếu `schema_version = 4` (hoặc thiếu tệp tách lớp `polarity_core.joblib`, `polarity_extended.joblib`, `benchmark_metrics.json`), khiến `load_or_train()` tự chuyển sang retrain lại từ đầu. | Khi có mạng Internet, chạy `python -m src.models.classical_ml --lang vi en --retrain` (hoặc `--lang en --retrain` nếu chỉ lệch nhánh `en`) để đồng bộ trọn bộ `.joblib` v4 + `benchmark_metrics.json` lên đúng `schema_version = 4`. |

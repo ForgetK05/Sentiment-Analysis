@@ -29,7 +29,7 @@ Sentiment-Analysis/
 ├── src/
 │   ├── __init__.py
 │   ├── runtime_profile.py           # Tự động phát hiện CPU/RAM/CUDA/MPS để thiết lập batch size, FP16, sequential offload, INT8 & số worker an toàn
-│   ├── ingestion/                   # Chuẩn bị dữ liệu: Tải video/ảnh Photo Mode (HTTP + Edge), crawl comment + reply (profile lưu phiên .browser_profile/tiktok_edge; mặc định 500 comment, 3 reply/comment)
+│   ├── ingestion/                   # Giai đoạn 0 (Chuẩn bị dữ liệu): Tải video/ảnh Photo Mode (HTTP + Edge), crawl comment + reply (profile tách theo kênh .browser_profile/tiktok_edge, tự mở khung bình luận & chờ tự nhiên chống rate-limit; mặc định 500 comment, 3 reply/comment)
 │   │   └── tiktok_collector.py
 │   ├── preprocessing/               # Giai đoạn 2: Lọc nhiễu bảo vệ thực thể video, nhận diện VI/EN, underthesea & TF-IDF ngữ cảnh
 │   │   └── text_cleaner.py
@@ -50,8 +50,35 @@ Sentiment-Analysis/
 ## Tài liệu chi tiết
 
 - **[STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md):** Tài liệu chuyên sâu cấp độ học thuật giải phẫu toàn bộ **Giai đoạn 3** — Kiến trúc 3 tầng & `RuntimeProfile`, Feature Engineering v4 (`15` đặc trưng MXH + `SharedSVD`), toán học của cả 10+1 Polarity & 6+1 Emotion (4 họ thuật toán), Smart OOF Meta-Ensemble & cache tách lớp v4, bảng Benchmark thực nghiệm VI/EN, `BilingualLexiconScorer`, 5 mô hình Transformer, công thức tổ hợp/hậu xử lý và **2 ví dụ truy vết số học thực tế** (`VI` + `EN`).
-- **[ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md):** Giải thích toàn bộ cấu trúc mã nguồn (bao gồm `src/runtime_profile.py`, `src/models/llm_client.py`), luồng hoạt động End-to-End 6 giai đoạn (`GĐ 0` → `GĐ 5`) và từ điển đầy đủ các cột CSV/JSON/HTML/Dashboard (9 tệp đầu ra).
+- **[ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md):** Giải thích toàn bộ cấu trúc mã nguồn (bao gồm `src/runtime_profile.py`, `src/models/llm_client.py`), luồng hoạt động End-to-End gồm **Giai đoạn 0 (Chuẩn bị dữ liệu) và 5 giai đoạn xử lý chính (`GĐ 1` → `GĐ 5`)**, từ điển dữ liệu đầu vào (`metadata.json`, `raw_comments.csv`, `media_context.json`, `audit_cache.json`) và giải mã chi tiết từng cột CSV/JSON, từng ô của 3 Dashboard PNG và 4 khu vực trong `report.html`.
 - **[SETUP_LOCAL_AI.md](SETUP_LOCAL_AI.md):** Hướng dẫn cài đặt chi tiết **Local AI (`Gemma 4 E2B` qua Docker Ollama)** tối ưu 4 GB VRAM, cấu hình **Google Gemini API Fallback & `.env`**, phiên trình duyệt `.browser_profile/tiktok_edge`, và môi trường `hand_env`.
+
+## Luồng 6 giai đoạn hoạt động (`GĐ 0 → GĐ 5`)
+
+| Giai đoạn | Vai trò | Dữ liệu vào | Cơ chế xử lý chính | Dữ liệu ra |
+| :--- | :--- | :--- | :--- | :--- |
+| **`GĐ 0`** | **Chuẩn bị dữ liệu** | Link TikTok (`--url`) hoặc thư mục có sẵn (`--input-dir`) | Tải `video.mp4` / bộ ảnh Photo Mode qua `yt-dlp` + Edge, tự mở khung bình luận & reply, bóc API TikTok và gom reply dưới cha theo `likes` giảm dần (hoặc nạp lại từ đĩa nếu chạy `--input-dir`). | `data/<post_id>/`: `video.mp4` (hoặc `images/`), `metadata.json`, `raw_comments.csv` |
+| **`GĐ 1`** | **Ngữ cảnh Media** *(tùy chọn)* | `video.mp4` / `images/` + `caption` (hoặc `media_context.json`) | Tách tối đa 8 khung hình `768px` + Faster-Whisper chép lời kèm mốc giờ; gọi **Gemma 4 E2B** (fallback **Gemini API**) trích JSON **11 trường Evidence-First** rồi xả sạch VRAM; tự dùng lại cache nếu đã có. | `data/<post_id>/media_context.json` (17 trường) |
+| **`GĐ 2`** | **Tiền xử lý NLP & Lọc nhiễu** | `raw_comments.csv` + `media_context.json` | Quy đổi 23 mã emoji TikTok & 38 teencode VI, nhận diện `vi`/`en`/`other`, lọc **7 tầng nhiễu** (nhưng bảo vệ thực thể xuất hiện trong video), tách từ `underthesea`, tính độ bám sát video (`is_on_topic`, `context_relevance`). | Hai nhánh trong RAM: bình luận hợp lệ (`vi`/`en`) đi tiếp `GĐ 3`; bình luận nhiễu tách ra `filtered_noise.csv` |
+| **`GĐ 3`** | **Lõi Phân tích Cảm xúc 3 Tầng** | Bình luận hợp lệ + `media_context.json` + `models/classical_ml/` | Định tuyến `vi`/`en` qua **Classical ML v4** (Core Top-5 + Meta-Ensemble hoặc 10+1/6+1) + **Từ điển & Luật song ngữ** + **Transformer** (`PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `DistilRoBERTa` theo `RuntimeProfile`); hợp nhất động + 4 luật hậu xử lý + tính `polarity_score` & `needs_review`. | `AnalyzedComment` (đủ nhãn, xác suất, phiếu bầu từng mô hình), thống kê phân bố độ tin cậy, từ khóa TF-IDF |
+| **`GĐ 4`** | **AI Đối chiếu độc lập** *(mặc định TẮT)* | `AnalyzedComment` + `media_context.json` + `audit_cache.json` | **Không sửa kết quả GĐ 3.** Khi bật `--ai-audit`, chọn ca rủi ro (`uncertain`) hoặc toàn bộ (`all`), tra/lưu `audit_cache.json`, chấm độc lập theo lô (`8` Ollama / `20` Gemini) và tính `agreement_vs_ai_pct`, `macro_f1_vs_ai`, `cohen_kappa_vs_ai`. | `ai_*` (8 cột bổ sung trong CSV), `model_comparison`, `ai_audit_verdict`, cập nhật `audit_cache.json` |
+| **`GĐ 5`** | **Xuất kết quả & Trực quan hóa** | Toàn bộ kết quả `GĐ 0 → GĐ 4` | Sắp bình luận cha–con đồng bộ `stt` **1–1**, xuất 4 file CSV 1 dòng `snake_case`, vẽ 2 Dashboard PNG 2×2 (cùng `dashboard.png` nếu truyền `--save-chart`), tạo `report.html` tự chứa và ghi `report.json`. | `outputs/<run_name>/` (8 tệp tự động + `dashboard.png`) |
+
+*(Xem giải phẫu chi tiết từng giai đoạn & ví dụ truy vết thực tế tại [ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md#22-giải-phẫu-chi-tiết-6-giai-đoạn-hoạt-động--luồng-dữ-liệu-vàora-gđ-0--gđ-5).)*
+
+## Giải mã nhanh các tệp kết quả xuất ra (`outputs/<run_name>/`)
+
+| Tệp xuất ra | Nguồn tạo | Đại diện cho điều gì? | Dùng để làm gì? | Chi tiết |
+| :--- | :--- | :--- | :--- | :--- |
+| `report.html` | `src/report_html.py` | Báo cáo tương tác 1 tệp (offline): KPI, SVG, bình luận tiêu biểu, **Comment X-Ray**, pipeline & ma trận đồng thuận | Mở trực tiếp bằng trình duyệt để xem nhanh toàn bộ kết quả, lọc ca khó và xuất CSV | [Xem §5.7](ARCHITECTURE_AND_DATA_GUIDE.md#57-reporthtml--báo-cáo-tương-tác-1-tệp-tự-chứa-offline) |
+| `dashboard_overview.png` | `src/visualization.py` | Biểu đồ 2×2 **Tổng quan Khán giả**: Polarity, 7 cảm xúc, Bám sát video (`On-topic`), Từ khóa TF-IDF | Đọc ngay thái độ đám đông, cảm xúc chủ đạo và từ khóa đại diện để chèn báo cáo | [Xem §5.6A](ARCHITECTURE_AND_DATA_GUIDE.md#a-dashboard_overviewpng-plot_overview_dashboard-165106-inch--tổng-quan-phản-ứng-khán-giả) |
+| `dashboard_models.png` | `src/visualization.py` | Biểu đồ 2×2 **Kỹ thuật Mô hình**: Phân bố/So sánh AI, Benchmark Offline, Tốc độ Log scale, Độ tin cậy & Đồng thuận | Đánh giá độ chắc chắn của mô hình trên video hiện tại và chi phí tốc độ từng tầng | [Xem §5.6B](ARCHITECTURE_AND_DATA_GUIDE.md#b-dashboard_modelspng-plot_models_dashboard-170112-inch--phân-tích--đánh-giá-kỹ-thuật-mô-hình) |
+| `dashboard.png` | `src/visualization.py` | *(Tùy chọn `--save-chart`)* Biểu đồ 2×2 gộp Polarity, 7 cảm xúc, Bám sát video, So sánh mô hình | Dùng khi cần 1 ảnh tổng hợp duy nhất | [Xem §5.6C](ARCHITECTURE_AND_DATA_GUIDE.md#c-dashboardpng-plot_sentiment_dashboard-165108-inch--tệp-thứ-9-qua---save-chart) |
+| `final_results.csv` | `src/pipeline.py` | Bảng kết quả sạch (**21 cột lõi** hoặc **29 cột** có `ai_*`): ID, sắc thái/cảm xúc, `polarity_score`, `is_on_topic`, `needs_review` | Phân tích định lượng bằng Excel / Pandas / Power BI hoặc lọc bình luận theo nhóm | [Xem §5.1](ARCHITECTURE_AND_DATA_GUIDE.md#51-final_resultscsv--bảng-kết-quả-sạch-21-cột-lõi--8-cột-ai_) |
+| `detailed_model_outputs.csv` | `src/pipeline.py` | Bảng kỹ thuật toàn phần (tối đa **54+9 cột**): văn bản trước/sau làm sạch, xác suất `score_*` và phiếu bầu từng mô hình con | Kiểm toán chi tiết lý do Ensemble chọn nhãn và so sánh phiếu từng mô hình | [Xem §5.2](ARCHITECTURE_AND_DATA_GUIDE.md#52-detailed_model_outputscsv--toàn-bộ-thông-số-kỹ-thuật-ngữ-cảnh-video-xác-suất--dự-đoán-từng-mô-hình) |
+| `filtered_noise.csv` | `src/pipeline.py` | Danh sách bình luận nhiễu bị loại (**9 cột**) kèm lý do tiếng Việt & mã lọc 7 tầng (`FILTERED_*`) | Kiểm tra đối chiếu để chắc chắn bộ lọc không loại nhầm bình luận có nghĩa | [Xem §5.3](ARCHITECTURE_AND_DATA_GUIDE.md#53-filtered_noisecsv--bình-luận-nhiễu-bị-lọc-bỏ-9-cột-tiêu-đề-1-dòng-snake_case) |
+| `model_comparison.csv` | `src/models/gemma_auditor.py` | Bảng đối chiếu theo tầng (**13 hoặc 16 cột**): tỷ lệ dự đoán `POS/NEU/NEG`, thời gian chạy, và `*_vs_ai` (nếu bật Audit) | So sánh trực diện hiệu năng & sự thiên lệch giữa Classical ML, Lexicon, DL, Hybrid | [Xem §5.4](ARCHITECTURE_AND_DATA_GUIDE.md#54-model_comparisoncsv--bảng-so-sánh-các-mô-hình-13-cột-lõi--3-cột-_vs_ai) |
+| `report.json` | `src/pipeline.py` | Hồ sơ máy đọc **14 khóa gốc**: phần cứng `RuntimeProfile`, trạng thái/timer `GĐ 0–GĐ 5`, thống kê tổng hợp, đường dẫn tệp | Tích hợp vào web/script tự động hoặc đối chiếu cấu hình chạy giữa các thử nghiệm | [Xem §5.5](ARCHITECTURE_AND_DATA_GUIDE.md#55-reportjson--hồ-sơ-tổng-hợp-máy-đọc-14-khóa-gốc) |
 
 ## Dự phòng tự động Google Gemini API & `.env` Hot-Reload
 
@@ -69,7 +96,7 @@ Khi chạy Giai đoạn 1 (trích xuất mới `media_context.json`) hoặc Giai
    cd E:\A\Sentiment-Analysis\AI_Local\gemma4-e2b
    docker compose up -d
    ```
-2. Mở [main.ipynb](main.ipynb), chọn nguồn đầu vào (**`1. Link TikTok`** để chuẩn bị dữ liệu vào `data/<post_id>/`, hoặc **`2. Thư mục đã chuẩn bị sẵn`** `data/<post_id>/` — tự nạp lại `media_context.json`), thiết lập `DEVICE = "auto"`, `FULL_MODELS = False` (nhóm **Core Ensemble**; đặt `True` để chạy đủ 10+1 mô hình), `MIN_DL_LANG_COUNT = 5`, `CPU_QUANTIZE = False`, `USE_AUDIT_CACHE = True`, cùng các tùy chọn thu thập/thống kê (`MAX_COMMENTS = 500`, `INCLUDE_REPLIES = True`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`) rồi chọn ngay trong hộp thoại tương tác:
+2. Mở [main.ipynb](main.ipynb), chọn nguồn đầu vào (**`1. Link TikTok`** để chạy **Giai đoạn 0 — Chuẩn bị dữ liệu** vào `data/<post_id>/`, hoặc **`2. Thư mục đã chuẩn bị sẵn`** `data/<post_id>/` — tự nạp lại `media_context.json`), thiết lập `DEVICE = "auto"`, `FULL_MODELS = False` (nhóm **Core Ensemble**; đặt `True` để chạy đủ 10+1 mô hình), `MIN_DL_LANG_COUNT = 5`, `CPU_QUANTIZE = False`, `USE_AUDIT_CACHE = True`, cùng các tùy chọn thu thập/thống kê (`MAX_COMMENTS = 500`, `INCLUDE_REPLIES = True`, `MAX_REPLIES_PER_COMMENT = 3`, `DEDUPLICATE_STATS = True`, `CRAWL_USE_PERSISTENT_PROFILE = True`) rồi chọn ngay trong hộp thoại tương tác:
    - **Giai đoạn 3:** `1` (**ML truyền thống** — Classical ML v4 + Từ điển & Luật, 0% Deep Learning) hoặc `2` (**Kiến trúc 3 tầng** — Deep Learning + Classical ML Ensemble + Từ điển & Luật, mặc định).
    - **Giai đoạn 4:** `y/N` (mặc định `N` — chọn có chạy **AI đối chiếu & so sánh độc lập** giữ nguyên kết quả GĐ 3 hay không, và phạm vi `1. Lọc thông minh (uncertain, mặc định)` / `2. Toàn bộ (all)`).
    - Sau khi chạy xong, hệ thống xuất **8 tệp tự động** ra `outputs/<run_name>/` (`report.html`, `final_results.csv`, `detailed_model_outputs.csv`, `filtered_noise.csv`, `model_comparison.csv`, `report.json`, `dashboard_overview.png`, `dashboard_models.png`) và hỗ trợ tệp thứ 9 `dashboard.png` (qua `--save-chart` hoặc `plot_sentiment_dashboard()`). Mở trực tiếp `outputs/<run_name>/report.html` bằng trình duyệt (hoặc bấm link ngay dưới Cell 2).
@@ -83,7 +110,7 @@ Khi chạy Giai đoạn 1 (trích xuất mới `media_context.json`) hoặc Giai
      python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --no-browser-profile
      python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --browser-profile ".browser_profile/custom_edge"
      ```
-   - **Chỉ chuẩn bị dữ liệu vào `data/<post_id>/` (tải media, crawl comments & lưu `media_context.json` rồi dừng):**
+   - **Chỉ chạy Giai đoạn 0 — Chuẩn bị dữ liệu vào `data/<post_id>/` (tải media, crawl comments & lưu `media_context.json` rồi dừng):**
      ```powershell
      python -m src.pipeline --url "https://www.tiktok.com/@username/video/1234567890" --prepare-only
      ```

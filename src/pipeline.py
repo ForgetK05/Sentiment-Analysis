@@ -1046,7 +1046,7 @@ class SentimentPipeline:
         save_chart: str | Path | None = None,
         show_progress: bool = True,
     ) -> dict[str, Any]:
-        """Chạy pipeline: Chuẩn bị -> GĐ 1..3 (3 tầng cảm xúc) -> (GĐ 4 AI đối chiếu) -> GĐ 5 Xuất & Trực quan hóa."""
+        """Chạy pipeline: GĐ 0 (Chuẩn bị dữ liệu) -> GĐ 1..3 (3 tầng cảm xúc) -> (GĐ 4 AI đối chiếu) -> GĐ 5 Xuất & Trực quan hóa."""
         if not tiktok_url and input_dir is None:
             raise ValueError(
                 "Cần cung cấp `tiktok_url` hoặc `input_dir` (thư mục data/<post_id>/)."
@@ -1092,10 +1092,10 @@ class SentimentPipeline:
 
         tiktok_bundle: TikTokMediaBundle | None = None
 
-        # CHUẨN BỊ DỮ LIỆU
+        # GIAI ĐOẠN 0 — CHUẨN BỊ DỮ LIỆU
         t_stage0 = time.perf_counter()
         if tiktok_url:
-            print(f"[Chuẩn bị dữ liệu] Đang tải video/ảnh & metadata vào {data_root / run_name}...")
+            print(f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Đang tải video/ảnh & metadata vào {data_root / run_name}...")
             collect_kwargs: dict[str, Any] = {
                 "url": tiktok_url,
                 "data_dir": data_root,
@@ -1178,7 +1178,7 @@ class SentimentPipeline:
         if run_media_analysis:
             if media_context_path is not None and media_context_path.is_file() and not force_reanalyze_media:
                 print(
-                    f"[Chuẩn bị dữ liệu] Đã nạp nội dung video/ảnh có sẵn từ {media_context_path} "
+                    f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Đã nạp nội dung video/ảnh có sẵn từ {media_context_path} "
                     "(bỏ qua chạy lại AI Media)."
                 )
                 media_result = MediaAnalysisResult.load_json(media_context_path)
@@ -1203,7 +1203,7 @@ class SentimentPipeline:
                 stage1_summary = f"{media_ai_label} + Whisper trích xuất ngữ cảnh mới"
                 if media_context_path is not None:
                     saved_ctx = media_result.save_json(media_context_path)
-                    print(f"[Chuẩn bị dữ liệu] Đã lưu ngữ cảnh video/ảnh vào {saved_ctx}")
+                    print(f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Đã lưu ngữ cảnh video/ảnh vào {saved_ctx}")
             else:
                 print("[Giai đoạn 1] Không có media đầu vào -> chạy thẳng trên bình luận.")
         elif effective_media is not None:
@@ -1237,7 +1237,7 @@ class SentimentPipeline:
 
         if prepare_only:
             print(
-                f"[Chuẩn bị dữ liệu] Hoàn tất chuẩn bị gói dữ liệu tại "
+                f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Hoàn tất chuẩn bị gói dữ liệu tại "
                 f"{resolved_data_dir or (data_root / run_name)} (prepare_only=True)."
             )
             return {
@@ -1664,7 +1664,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--prepare-only",
         action="store_true",
-        help="Chỉ chạy bước Chuẩn bị dữ liệu (lưu media, comments, media_context.json vào data/<post_id>/) rồi dừng.",
+        help="Chỉ chạy Giai đoạn 0 — Chuẩn bị dữ liệu (lưu media, comments, media_context.json vào data/<post_id>/) rồi dừng.",
     )
     audit_group = parser.add_mutually_exclusive_group()
     audit_group.add_argument(
@@ -1872,7 +1872,7 @@ def main() -> None:
     )
 
     if report.get("prepare_only"):
-        print("\n=== HOÀN TẤT CHUẨN BỊ DỮ LIỆU ===")
+        print("\n=== HOÀN TẤT GIAI ĐOẠN 0 — CHUẨN BỊ DỮ LIỆU ===")
         print(f"- Thư mục dữ liệu : {report.get('data_dir')}")
         print(f"- Media context   : {report.get('media_context_path')}")
         return

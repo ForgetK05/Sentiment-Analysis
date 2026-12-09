@@ -109,9 +109,9 @@ Nhánh thứ ba (`social_lex`) trích xuất **15 đặc trưng liên tục/nh�
 | 9 | `has_intensifier` | $\mathbb{I}\!\left[\exists t \in \text{tokens} : t \in V_{\text{int\_high}}\right]$ | `14` từ VI / `12` từ EN | Cờ xuất hiện phó từ nhấn mạnh (`quá`, `fucking`...) |
 | 10 | `excl_ratio` | $\min\!\left(1.0,\; \frac{\text{count}(\text{"!"})}{3.0}\right)$ | Chuẩn hóa $\ge 3$ dấu `!` | Mức độ cảm thán/bức xúc/hào hứng |
 | 11 | `quest_ratio` | $\min\!\left(1.0,\; \frac{\text{count}(\text{"?"})}{3.0}\right)$ | Chuẩn hóa $\ge 3$ dấu `?` | Tín hiệu câu hỏi (`NEU`) hoặc chất vấn |
-| 12 | `upper_ratio` | $\begin{cases} \frac{\sum_{c \in \mathcal{A}} \mathbb{I}[c \text{ viết hoa}]}{|\mathcal{A}|} & |\mathcal{A}| > 0 \\ 0.0 & |\mathcal{A}| = 0 \end{cases}$ | Tập chữ cái $\mathcal{A}$ | Tỷ lệ chữ viết hoa (`ALL-CAPS` nhấn mạnh) |
-| 13 | `char_len_norm` | $\min\!\left(1.0,\; \frac{|\text{txt}|}{160.0}\right)$ | Chuẩn hóa $160$ ký tự | Độ dài ký tự (comment dài thường nhiều sắc thái) |
-| 14 | `word_count_norm` | $\min\!\left(1.0,\; \frac{|\text{tokens}|}{30.0}\right)$ | Chuẩn hóa $30$ token | Độ dài số từ |
+| 12 | `upper_ratio` | $\frac{\text{count}_{\text{upper}}(\mathcal{A})}{\max(1,\, \lvert\mathcal{A}\rvert)}$ *(bằng $0.0$ khi $\lvert\mathcal{A}\rvert = 0$)* | Tập chữ cái $\mathcal{A}$ | Tỷ lệ chữ viết hoa (`ALL-CAPS` nhấn mạnh) |
+| 13 | `char_len_norm` | $\min\!\left(1.0,\; \frac{\lvert\text{txt}\rvert}{160.0}\right)$ | Chuẩn hóa $160$ ký tự | Độ dài ký tự (comment dài thường nhiều sắc thái) |
+| 14 | `word_count_norm` | $\min\!\left(1.0,\; \frac{\lvert\text{tokens}\rvert}{30.0}\right)$ | Chuẩn hóa $30$ token | Độ dài số từ |
 | 15 | `emoji_repeat_signal` | $\mathbb{I}\!\left[\text{regex}_{\text{emoji}}(\text{txt}) \lor \text{regex}_{\text{repeat}}(\text{low})\right]$ | `U+1F300..1FAFF`, `(.)\1{2,}` | Tín hiệu có emoji hoặc kéo dài ký tự $\ge 3$ lần |
 
 ### 2.3. Nén chiều dùng chung `_SharedSVDSocialTransformer(n_components=96)`
@@ -132,13 +132,21 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 
 #### (1) `tfidf_nb` — `MultinomialNB` *(Polarity — Extended)*
 - **Trực giác toán học:** Giả định các đặc trưng $x_j$ độc lập có điều kiện theo từng lớp $c \in \{\text{POS}, \text{NEU}, \text{NEG}\}$, tính xác suất hậu nghiệm theo định lý Bayes với làm mượt Laplace/Lidstone $\alpha$:
-  $$\hat{\theta}_{cj} = \frac{\sum_{i: y_i = c} x_{ij} + \alpha}{\sum_{i: y_i = c} \sum_{k} x_{ik} + \alpha d}, \quad \hat{y} = \arg\max_{c} \left(\ln P(c) + \sum_{j=1}^d x_j \ln \hat{\theta}_{cj}\right)$$
+
+$$
+\hat{\theta}_{cj} = \frac{\sum_{i: y_i = c} x_{ij} + \alpha}{\sum_{i: y_i = c} \sum_{k} x_{ik} + \alpha d}, \quad \hat{y} = \arg\max_{c} \left(\ln P(c) + \sum_{j=1}^d x_j \ln \hat{\theta}_{cj}\right)
+$$
+
 - **Lớp sklearn & Lưới tuning:** `sklearn.naive_bayes.MultinomialNB`, tìm kiếm $\alpha \in \{0.2, 0.5, 1.0\}$ (mặc định `0.5`).
 - **Tối ưu thực tế (v4):** VI chọn `alpha=0.2`, EN chọn `alpha=0.2`. Điểm mạnh là tốc độ cực nhanh ($< 2\text{ ms}$), nhưng yếu hơn ở dữ liệu mất cân bằng lớp.
 
 #### (2) `tfidf_cnb` & `emo_cnb` — `ComplementNB` *(Polarity Extended & Emotion Base)*
 - **Trực giác toán học:** Khắc phục nhược điểm thiên lệch lớp đa số của `MultinomialNB` bằng cách ước lượng xác suất dựa trên **tất cả các mẫu KHÔNG thuộc lớp $c$** (tập phần bù $\bar{c}$):
-  $$\hat{\theta}_{cj}^{(\text{comp})} = \frac{\sum_{i: y_i \ne c} x_{ij} + \alpha}{\sum_{i: y_i \ne c} \sum_{k} x_{ik} + \alpha d}, \quad w_{cj} = -\ln \hat{\theta}_{cj}^{(\text{comp})}$$
+
+$$
+\hat{\theta}_{cj}^{(\text{comp})} = \frac{\sum_{i: y_i \ne c} x_{ij} + \alpha}{\sum_{i: y_i \ne c} \sum_{k} x_{ik} + \alpha d}, \quad w_{cj} = -\ln \hat{\theta}_{cj}^{(\text{comp})}
+$$
+
   Hệ thống cố định `norm=False` (không chuẩn hóa $L_1$ trên vector trọng số $w_c$) vì giữ nguyên tỷ lệ log-likelihood phần bù cho xác suất hiệu chỉnh tốt hơn khi trộn Soft-Vote.
 - **Lớp sklearn & Lưới tuning:** `sklearn.naive_bayes.ComplementNB(norm=False, alpha=...)`, lưới $\alpha \in \{0.2, 0.5, 1.0\}$.
 - **Tối ưu thực tế (v4):** `tfidf_cnb` VI (`alpha=0.2`), EN (`alpha=0.5`); `emo_cnb` VI (`alpha=0.5`), EN (`alpha=0.5`). Đáng chú ý trên EN Emotion, `emo_cnb` là mô hình duy nhất nhận diện được phần nào lớp siêu hiếm `Disgust` (F1 `0.2667` trên 6 mẫu test).
@@ -149,14 +157,22 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 
 #### (3) `tfidf_lr` & `emo_lr` — `LogisticRegression` *(Polarity Core & Emotion Core)*
 - **Trực giác toán học:** Học trực tiếp siêu phẳng phân biệt đa lớp bằng hàm Softmax (Multinomial Cross-Entropy Loss) với chuẩn hóa $L_2$:
-  $$\min_{\mathbf{W}, \mathbf{b}} \;\frac{1}{2}\|\mathbf{W}\|_F^2 + C \sum_{i=1}^N \omega_{y_i} \left(-\ln \frac{\exp(\mathbf{w}_{y_i}^\top \mathbf{x}_i + b_{y_i})}{\sum_{k} \exp(\mathbf{w}_k^\top \mathbf{x}_i + b_k)}\right)$$
+
+$$
+\min_{\mathbf{W}, \mathbf{b}} \;\frac{1}{2}\|\mathbf{W}\|_F^2 + C \sum_{i=1}^N \omega_{y_i} \left(-\ln \frac{\exp(\mathbf{w}_{y_i}^\top \mathbf{x}_i + b_{y_i})}{\sum_{k} \exp(\mathbf{w}_k^\top \mathbf{x}_i + b_k)}\right)
+$$
+
   trong đó $\omega_{y_i} = 1$ nếu `class_weight=None` hoặc $\omega_{y_i} = \frac{N}{K \cdot N_{y_i}}$ nếu `class_weight="balanced"`.
 - **Lớp sklearn & Lưới tuning:** `sklearn.linear_model.LogisticRegression(max_iter=1500, random_state=42)`, lưới `C` $\in \{0.5, 1.0, 2.0\} \times$ `class_weight` $\in \{\text{None}, \text{"balanced"}\}$ (6 cấu hình).
 - **Tối ưu thực tế (v4):** `tfidf_lr` VI chọn `{C: 2.0, class_weight: "balanced"}`, EN `{C: 1.0, class_weight: "balanced"}`; `emo_lr` cả VI và EN chọn `{C: 2.0, class_weight: "balanced"}`. Trọng số `coef_` của `tfidf_lr` còn được trích xuất làm **Top Features** giải thích mô hình trong `report.html` và `benchmark_metrics.json`.
 
 #### (4) `tfidf_ridge` & `emo_ridge` — `RidgeClassifier` + Platt Calibration *(Polarity Core & Emotion Core)*
 - **Trực giác toán học:** Quy bài toán phân loại $K$ lớp về hồi quy bình phương tối thiểu chuẩn hóa $L_2$ (Tikhonov regularization) lên mục tiêu mã hóa $\{-1, +1\}$:
-  $$\min_{\mathbf{W}, \mathbf{b}} \sum_{i=1}^N \omega_{y_i} \left\|\mathbf{W}\mathbf{x}_i + \mathbf{b} - \tilde{\mathbf{y}}_i\right\|_2^2 + \alpha \|\mathbf{W}\|_F^2$$
+
+$$
+\min_{\mathbf{W}, \mathbf{b}} \sum_{i=1}^N \omega_{y_i} \left\|\mathbf{W}\mathbf{x}_i + \mathbf{b} - \tilde{\mathbf{y}}_i\right\|_2^2 + \alpha \|\mathbf{W}\|_F^2
+$$
+
   Vì `RidgeClassifier` chỉ có `decision_function` (không có `predict_proba` gốc), pipeline bọc bằng **`CalibratedClassifierCV(..., cv=3, method="sigmoid")`** (hiệu chỉnh Platt Scaling 3-fold) để biến đổi biên khoảng cách thành xác suất $[0, 1]$ khớp chuẩn với meta-learner.
 - **Lớp sklearn & Lưới tuning:** `CalibratedClassifierCV(RidgeClassifier(random_state=42), cv=3, method="sigmoid")`, lưới `alpha` $\in \{0.5, 1.0, 2.0\} \times$ `class_weight` $\in \{\text{None}, \text{"balanced"}\}$.
 - **Tối ưu thực tế (v4):** Trên VI Polarity, `tfidf_ridge` (`alpha=2.0, balanced`) đạt hiệu năng đơn lẻ cao nhất (`Acc=0.6499`, `Macro-F1=0.6500`); trên VI Emotion đạt `Acc=0.6032`.
@@ -165,7 +181,11 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 - **Trực giác toán học:** Tối ưu hàm mất mát tuyến tính bằng hạ gradient ngẫu nhiên (Stochastic Gradient Descent) với chuẩn hóa $L_2$ ($\alpha \|\mathbf{W}\|_F^2$), tự động chọn giữa 2 hàm mất mát có xác suất:
   - `log_loss` (tương đương Logistic Regression tối ưu bằng SGD): $\ell(y, f) = \ln(1 + e^{-y f})$.
   - `modified_huber` (loss trơn bậc 2 biên $f \in [-1, 1]$, kháng ngoại lai tốt hơn hinge thuần và xuất trực tiếp xác suất):
-    $$\ell(y, f) = \begin{cases} \max(0, 1 - yf)^2 & yf \ge -1 \\ -4yf & yf < -1 \end{cases}$$
+
+$$
+\ell(y, f) = \begin{cases} \max(0, 1 - yf)^2 & yf \ge -1 \\ -4yf & yf < -1 \end{cases}
+$$
+
 - **Lớp sklearn & Lưới tuning:** `sklearn.linear_model.SGDClassifier(max_iter=1500, tol=1e-4, random_state=42)`, lưới `loss` $\in \{\text{"log\_loss"}, \text{"modified\_huber"}\} \times$ `class_weight` $\in \{\text{None}, \text{"balanced"}\} \times$ `alpha` $\in \{10^{-5}, 5\cdot 10^{-5}\}$ (8 cấu hình).
 - **Tối ưu thực tế (v4):** VI Polarity chọn `modified_huber, alpha=5e-5, balanced` (`Acc=0.6466`); EN Polarity chọn `log_loss, alpha=5e-5, balanced` (`Acc=0.6316`, cao nhất trong các base models EN).
 
@@ -175,7 +195,11 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 
 #### (6) `tfidf_svm` & `emo_svm` — `LinearSVC` + Platt Calibration *(Polarity Core & Emotion Core)*
 - **Trực giác toán học:** Tối ưu siêu phẳng cực đại biên (Maximum-Margin) theo Squared Hinge Loss trên không gian TF-IDF ~65.000 chiều:
-  $$\min_{\mathbf{w}_c, b_c} \;\frac{1}{2}\|\mathbf{w}_c\|_2^2 + C \sum_{i=1}^N \omega_{y_i} \max\!\big(0,\; 1 - y_{ic}(\mathbf{w}_c^\top \mathbf{x}_i + b_c)\big)^2$$
+
+$$
+\min_{\mathbf{w}_c, b_c} \;\frac{1}{2}\|\mathbf{w}_c\|_2^2 + C \sum_{i=1}^N \omega_{y_i} \max\!\big(0,\; 1 - y_{ic}(\mathbf{w}_c^\top \mathbf{x}_i + b_c)\big)^2
+$$
+
   Tương tự Ridge, được bọc qua **`CalibratedClassifierCV(LinearSVC(...), cv=3, method="sigmoid")`** để quy đổi khoảng cách hình học tới siêu phẳng thành xác suất tin cậy.
 - **Lớp sklearn & Lưới tuning:** `CalibratedClassifierCV(LinearSVC(max_iter=3000, random_state=42), cv=3, method="sigmoid")`, lưới `C` $\in \{0.25, 0.5, 1.0\} \times$ `class_weight` $\in \{\text{None}, \text{"balanced"}\}$.
 - **Tối ưu thực tế (v4):** Cả VI và EN Polarity đều chọn `{C: 0.25, class_weight: "balanced"}`.
@@ -184,15 +208,23 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 - **Trực giác toán học (Wang & Manning, 2012):** Kết hợp ưu thế đếm tỷ lệ xác suất của Naive Bayes với năng lực tìm biên của Linear SVM theo lược đồ **One-vs-Rest (OvR)** cho từng lớp $c$:
   1. Tính vector đếm làm mượt lớp dương $\mathbf{p} = \sum_{i: y_i = c} \mathbf{x}_i + \alpha$ và phần bù $\mathbf{q} = \sum_{i: y_i \ne c} \mathbf{x}_i + \alpha$, chuẩn hóa $\tilde{\mathbf{p}} = \mathbf{p}/\|\mathbf{p}\|_1$, $\tilde{\mathbf{q}} = \mathbf{q}/\|\mathbf{q}\|_1$.
   2. Tính **log-count ratio**:
-     $$\mathbf{r}_c = \ln \frac{\max(\tilde{\mathbf{p}}, 10^{-12})}{\max(\tilde{\mathbf{q}}, 10^{-12})}$$
+
+$$
+\mathbf{r}_c = \ln \frac{\max(\tilde{\mathbf{p}}, 10^{-12})}{\max(\tilde{\mathbf{q}}, 10^{-12})}
+$$
+
   3. Nhân trọng số từng đặc trưng $\mathbf{X}_{\text{NB}} = \mathbf{X} \odot \mathbf{r}_c$ rồi huấn luyện bộ phân loại nhị phân `CalibratedClassifierCV(LinearSVC(C=C, ...), cv=eff_cv, method="sigmoid")` (với `eff_cv = min(2, pos_cnt, neg_cnt)`; tự fallback sang `LogisticRegression` nếu lớp quá hiếm có `eff_cv < 2`).
   4. Chuẩn hóa tổng xác suất OvR trên $K$ lớp về `1.0`.
 - **Lớp cài đặt & Lưới tuning:** Custom `_NBSVMClassifier(cv=2, alpha=1.0, random_state=42)`, lưới `{C: 0.25, class_weight: None}` và `{C: 0.5, class_weight: None}`.
 - **Tối ưu thực tế (v4):** Trên EN Emotion, `emo_nbsvm` đạt `Acc=0.8026 / Weighted-F1=0.8019` — cao nhất toàn bộ các mô hình Emotion cơ sở.
 
 #### (8) `tfidf_rbf_svm` — `StandardScaler + Calibrated SVC(kernel="rbf")` *(Polarity — Extended)*
-- **Trực giác toán học:** Chiếu dữ liệu nén `SVD(96) + 15 Social` (111 chiều) sang không gian Hilbert vô hạn chiều bằng nhân hàm cơ sở xuyên tâm Gaussian (RBF) để nắm bắt ranh giới phi tuyến:
-  $$K(\mathbf{x}_i, \mathbf{x}_j) = \exp\!\left(-\gamma \|\tilde{\mathbf{x}}_i - \tilde{\mathbf{x}}_j\|_2^2\right), \quad \gamma = \frac{1}{d \cdot \text{Var}(\tilde{\mathbf{X}})} \text{ (`gamma="scale"` )}$$
+- **Trực giác toán học:** Chiếu dữ liệu nén `SVD(96) + 15 Social` (111 chiều) sang không gian Hilbert vô hạn chiều bằng nhân hàm cơ sở xuyên tâm Gaussian (RBF) để nắm bắt ranh giới phi tuyến (`gamma="scale"`):
+
+$$
+K(\mathbf{x}_i, \mathbf{x}_j) = \exp\!\left(-\gamma \|\tilde{\mathbf{x}}_i - \tilde{\mathbf{x}}_j\|_2^2\right), \quad \gamma = \frac{1}{d \cdot \text{Var}(\tilde{\mathbf{X}})}
+$$
+
   với $\tilde{\mathbf{x}}$ đã chuẩn hóa Z-score qua `StandardScaler()`.
 - **Lớp sklearn & Tham số:** Bọc trong `_SubsampledClassifier(max_samples=3500, random_state=42)` (lấy mẫu phân tầng tối đa 3.500 dòng để tránh độ phức tạp $O(N^2\text{–}N^3)$ của Kernel SVM trên CPU) $\rightarrow$ `Pipeline([("scaler", StandardScaler()), ("svc", CalibratedClassifierCV(SVC(kernel="rbf", C=1.5, gamma="scale", class_weight="balanced"), cv=3, ensemble=False))])`.
 
@@ -202,12 +234,19 @@ Trong code (`POLARITY_MODEL_META`, `EMOTION_MODEL_META` ở [`src/models/classic
 
 #### (9) `tfidf_rf` — `_SmallBatchSafeRF` *(Polarity — Extended)*
 - **Trực giác toán học:** Rừng ngẫu nhiên (Bagging) gồm $B = 150$ cây quyết định huấn luyện song song trên tập bootstrap của đặc trưng dày 111 chiều (`SVD(96) + 15 Social`), cực tiểu hóa độ bất thuần Gini và lấy trung bình phân bố lá:
-  $$\hat{P}_{\text{RF}}(y = c \mid \mathbf{x}) = \frac{1}{B}\sum_{b=1}^B \hat{P}_{T_b}(y = c \mid \mathbf{x})$$
+
+$$
+\hat{P}_{\text{RF}}(y = c \mid \mathbf{x}) = \frac{1}{B}\sum_{b=1}^B \hat{P}_{T_b}(y = c \mid \mathbf{x})
+$$
+
 - **Lớp cài đặt & Tối ưu thực tế:** `_SmallBatchSafeRF(n_estimators=150, max_depth=18, min_samples_leaf=3, class_weight="balanced_subsample", small_batch_threshold=500, n_jobs=-1)`. Khi suy luận batch $< 500$ dòng (tình huống phổ biến trên 1 video TikTok ~160–500 comment), wrapper tự chuyển tạm `n_jobs=1` để triệt tiêu chi phí khởi tạo thread pool của `joblib` (giảm thời gian suy luận từ vài trăm mili-giây xuống vài mili-giây).
 
 #### (10) `tfidf_tree` — `HistGradientBoostingClassifier` *(Polarity — Extended)*
 - **Trực giác toán học:** Tăng cường độ dốc dựa trên histogram (tương tự LightGBM), rời rạc hóa 111 đặc trưng liên tục vào tối đa 255 thùng (bins) rồi cộng dồn tuần tự $M = 200$ cây nhỏ sửa phần dư gradient âm của hàm Cross-Entropy đa lớp với chuẩn hóa $L_2$ trên giá trị lá ($\lambda = 0.2$):
-  $$F_m(\mathbf{x}) = F_{m-1}(\mathbf{x}) + \eta \, h_m(\mathbf{x}), \quad \eta = 0.07$$
+
+$$
+F_m(\mathbf{x}) = F_{m-1}(\mathbf{x}) + \eta \, h_m(\mathbf{x}), \quad \eta = 0.07
+$$
 - **Lớp sklearn & Tham số:** `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.07, max_depth=6, min_samples_leaf=20, l2_regularization=0.2, random_state=42)`.
 
 ---
@@ -232,7 +271,10 @@ Hàm `_fit_oof_ensemble()` ([`src/models/classical_ml.py`](src/models/classical_
 2. **So sánh 3 chiến lược ứng viên trên OOF Macro-F1:**
    - **Chiến lược A (`oof_stacking_lr`):** Ghép ngang xác suất OOF của Top-5 thành ma trận meta $\mathbf{M} \in \mathbb{R}^{N \times 5K}$, chạy vòng lặp CV lồng (`inner_skf = StratifiedKFold(3, random_state=123)`) tìm $(C, \text{class\_weight}) \in \{0.05, 0.1, 0.5, 1.0\} \times \{\text{None}, \text{"balanced"}\}$ cho `LogisticRegression` meta-learner sao cho Macro-F1 cao nhất.
    - **Chiến lược B (`top4_weighted_soft_vote`):** Tính trung bình có trọng số phi tuyến trên Top-4:
-     $$w_m = \max\!\big(0.05,\; \text{OOF\_MacroF1}_m - 0.30\big)^2, \quad \hat{P}(\mathbf{x}) = \frac{\sum_{m \in \text{Top4}} w_m \hat{P}_m(\mathbf{x})}{\sum_{m \in \text{Top4}} w_m}$$
+
+$$
+w_m = \max\!\big(0.05,\; \text{OOF\_MacroF1}_m - 0.30\big)^2, \quad \hat{P}(\mathbf{x}) = \frac{\sum_{m \in \text{Top4}} w_m \hat{P}_m(\mathbf{x})}{\sum_{m \in \text{Top4}} w_m}
+$$
    - **Chiến lược C (`top4_uniform_soft_vote`):** Trung bình đều trên Top-4 ($\frac{1}{4}\sum_{m \in \text{Top4}} \hat{P}_m(\mathbf{x})$).
 
 3. **Lựa chọn & Tối ưu suy luận (`predict_proba_from_base_probs`):**
@@ -334,14 +376,19 @@ Lớp `BilingualLexiconScorer` ([`src/models/classical_ml.py`](src/models/classi
 3. **Cửa sổ phủ định $2$ token trước:**
    - **Với `vi`:** Nếu gặp từ phủ định trong `tokens[max(0, i-2):i]`:
      - Nếu là từ âm (`neg_w > 0`) và cả câu chứa cụm leo thang (`_VI_ESCALATION_MARKERS`, vd *"nói xấu chứ không phải khen"*) $\to$ **không đảo dấu** (`is_negated = False`).
-     - Nếu bị phủ định: từ dương chuyển sang âm với hệ số `0.90` ($\text{neg\_sum} \mathrel{+}= 0.90 \cdot w_0 m$); từ âm chuyển nhẹ sang dương với hệ số `0.40` ($\text{pos\_sum} \mathrel{+}= 0.40 \cdot w_0 m$).
+     - Nếu bị phủ định: từ dương chuyển sang âm với hệ số `0.90` ($\text{neg\_sum} \leftarrow \text{neg\_sum} + 0.90 \cdot w_0 m$); từ âm chuyển nhẹ sang dương với hệ số `0.40` ($\text{pos\_sum} \leftarrow \text{pos\_sum} + 0.40 \cdot w_0 m$).
    - **Với `en`:** Tương tự, có thêm điều kiện `if tok == "love" and "no more" in lower_full: is_negated = True`. Hệ số đảo chiều là `0.85` (dương bị phủ định) và `0.45` (âm bị phủ định).
 4. **Ánh xạ mũ `_to_probs(pos_sum, neg_sum)`:**
    - Nếu $\text{strength} = S_{\text{pos}} + S_{\text{neg}} < 0.15$ (câu không có tín hiệu từ điển rõ ràng): trả mặc định `{"POS": 0.15, "NEG": 0.15, "NEU": 0.70}`.
    - Ngược lại, tính giá trị mũ bị chặn trần để tránh tràn số:
-     $$r_{\text{POS}} = \exp\!\big(\min(6.0,\; 1.15 \cdot S_{\text{pos}})\big), \quad r_{\text{NEG}} = \exp\!\big(\min(6.0,\; 1.15 \cdot S_{\text{neg}})\big)$$
-     $$r_{\text{NEU}} = \exp\!\big(\max(0.0,\; 1.20 - 0.35 \cdot |S_{\text{pos}} - S_{\text{neg}}|)\big)$$
-     $$P_{\text{lex}}(c) = \text{round}\!\left(\frac{r_c}{r_{\text{POS}} + r_{\text{NEG}} + r_{\text{NEU}}},\; 4\right), \quad c \in \{\text{POS}, \text{NEG}, \text{NEU}\}$$
+
+$$
+\begin{aligned}
+r_{\text{POS}} &= \exp\!\big(\min(6.0,\; 1.15 \cdot S_{\text{pos}})\big), \quad r_{\text{NEG}} = \exp\!\big(\min(6.0,\; 1.15 \cdot S_{\text{neg}})\big) \\
+r_{\text{NEU}} &= \exp\!\big(\max(0.0,\; 1.20 - 0.35 \cdot \lvert S_{\text{pos}} - S_{\text{neg}} \rvert)\big) \\
+P_{\text{lex}}(c) &= \text{round}\!\left(\frac{r_c}{r_{\text{POS}} + r_{\text{NEG}} + r_{\text{NEU}}},\; 4\right), \quad c \in \{\text{POS}, \text{NEG}, \text{NEU}\}
+\end{aligned}
+$$
 
 ---
 
@@ -480,18 +527,29 @@ $$
   - *Khi dùng DL (`used_dl_for_item = True`):* `(pred_visobert != "" and pred_dl_primary != pred_visobert)` $\lor$ `(pred_nbsvm != "" and pred_svm != pred_nbsvm)` $\lor$ `(pol_conf < 0.65)` $\lor$ `has_sarcasm_signal` $\lor$ `extra_needs_audit`.
   - *Khi không dùng DL (`used_dl_for_item = False`):* `(pred_nbsvm != "" and pred_svm != pred_nbsvm)` $\lor$ `(pred_lr != "" and pred_svm != "" and pred_lr != pred_svm)` $\lor$ `(pred_ml_ensemble != "" and pol_label != pred_ml_ensemble)` $\lor$ `(pol_conf < 0.65)` $\lor$ `has_sarcasm_signal` $\lor$ `extra_needs_audit`.
 
+### 8.6. Ánh xạ đầu ra Giai đoạn 3 sang các tệp kết quả (`outputs/<run_name>/`)
+
+Mọi kết quả tính được ở Giai đoạn 3 được `GĐ 5` ghi trực tiếp ra bộ tệp đầu ra như sau *(xem chi tiết toàn bộ schema & cách đọc tại [ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md#5-từ-điển-dữ-liệu--ý-nghĩa-kết-quả-đầu-ra-outputsrun_name))*:
+
+| Đại lượng tạo ra ở Giai đoạn 3 | Xuất vào tệp đầu ra nào? | Ý nghĩa đối với người đọc |
+| :--- | :--- | :--- |
+| `polarity`, `polarity_vi`, `polarity_score`, `polarity_confidence_pct`, `emotion`, `emotion_vi`, `emotion_confidence_pct`, `needs_audit` | `final_results.csv`, `detailed_model_outputs.csv`, `report.html` | Kết quả chính thức về thái độ, cường độ và cảm xúc của từng bình luận sạch. |
+| `score_pos`, `score_neg`, `score_neu`, `pred_lr..pred_nbsvm`, `pred_ml_ensemble`, `pred_lexicon`, `pred_phobert`, `pred_visobert`, `pred_roberta`, `context_alignment` | `detailed_model_outputs.csv`, `report.html` (**Comment X-Ray**) | Xác suất sau Norm #2 và phiếu bầu từng nhánh mô hình để kiểm toán ca khó. |
+| Thống kê tổng hợp mô hình, `inference_time_sec` | `model_comparison.csv`, `report.json`, `dashboard_models.png` | Bảng & biểu đồ đối chiếu tỷ lệ `POS/NEU/NEG` và tốc độ thực thi theo tầng. |
+| `confidence_distribution` (`Cao >=80%`, `Trung bình 65–80%`, `Cần rà soát <65%`), `branch_agreement_pct`, `classical_ml_benchmark` | `report.json`, `dashboard_models.png`, `report.html` | Thước đo độ tự tin và mức độ đồng thuận của các mô hình trên chính video đang chạy. |
+
 ---
 
 ## 9. 2 Ví dụ Truy vết Số học Thực tế (1 VI + 1 EN) & Ma trận Hướng dẫn Sử dụng
 
-### 9.1. Ví dụ 1 — Bình luận Tiếng Việt thật từ `outputs/verify_vi_hybrid_gpu/` (`stt = 2`)
+### 9.1. Ví dụ 1 — Bình luận Tiếng Việt thật từ `outputs/7712874877576891669/` (`stt = 2`)
 
 - **Ngữ cảnh video (`data/7712874877576891669/media_context.json`):** Video hamster ăn táo, `muc_dich_chinh = "Giải trí / Hài hước"` $\implies$ **`is_humor_media = True`** (khớp từ khóa `"hài"`, `"giải trí"` trong `_HUMOR_MEDIA_MARKERS`).
 - **Dữ liệu bình luận (`reply_id = 7713187942735725333`):**
   - Nguyên văn: `"bro có thể đã quá ám ảnh về cái đó à😂"`
   - `cleaned_text`: `"bro có thể đã quá ám ảnh về cái đó à😂"`
   - `segmented_text`: `"bro có_thể đã quá ám_ảnh về cái đó à 😂"`
-  - Cờ GĐ 2: `is_on_topic = False`, `context_relevance = 0.0657`, `has_sarcasm_signal = False`.
+  - Cờ GĐ 2: `is_on_topic = False`, `context_relevance = 0.0867`, `has_sarcasm_signal = False`.
 - **Bước 1 — Đầu ra xác suất 4 nhánh Polarity & PhoBERT Emotion:**
   - `PhoBERT`: `POS=0.0730, NEG=0.2952, NEU=0.6318` $\to$ `NEU`, $\text{margin} = 0.6318 - 0.2952 = 0.3366$, $\text{sharpness} = \text{clamp}(0.55 + 0.3366) = 0.8866 \implies w_{\text{Pho}} = 0.40 \times 0.8866 = \mathbf{0.35464}$
   - `ViSoBERT`: `POS=0.9779, NEG=0.0184, NEU=0.0037` $\to$ `POS`, $\text{margin} = 0.9595$, $\text{sharpness} = 1.35$ (kịch trần) $\implies w_{\text{Viso}} = 0.20 \times 1.35 = \mathbf{0.27000}$
@@ -499,9 +557,15 @@ $$
   - `Lexicon (VI)`: `POS=0.1500, NEG=0.1500, NEU=0.7000` $\to$ `NEU` (không có từ điển VI khớp, `strength=0`), $\text{margin} = 0.55$, $\text{sharpness} = 1.10 \implies w_{\text{Lex}} = 0.15 \times 1.10 = \mathbf{0.16500}$
   - `PhoBERT-Emotion` (thô): `Sadness=0.9316, Fear=0.0488, Enjoyment=0.0073, Surprise=0.0066, Other=0.0029, Anger=0.0019, Disgust=0.0008`.
 - **Bước 2 — Tổ hợp có trọng số & Chuẩn hóa #1:**
-  $$\text{raw}(\text{POS}) = 0.35464(0.0730) + 0.27(0.9779) + 0.3375(0.0182) + 0.165(0.15) = 0.320814$$
-  $$\text{raw}(\text{NEG}) = 0.35464(0.2952) + 0.27(0.0184) + 0.3375(0.9376) + 0.165(0.15) = 0.450848$$
-  $$\text{raw}(\text{NEU}) = 0.35464(0.6318) + 0.27(0.0037) + 0.3375(0.0443) + 0.165(0.70) = 0.355512$$
+
+$$
+\begin{aligned}
+\text{raw}(\text{POS}) &= 0.35464(0.0730) + 0.27(0.9779) + 0.3375(0.0182) + 0.165(0.15) = 0.320814 \\
+\text{raw}(\text{NEG}) &= 0.35464(0.2952) + 0.27(0.0184) + 0.3375(0.9376) + 0.165(0.15) = 0.450848 \\
+\text{raw}(\text{NEU}) &= 0.35464(0.6318) + 0.27(0.0037) + 0.3375(0.0443) + 0.165(0.70) = 0.355512
+\end{aligned}
+$$
+
   Tổng $= 1.127174 \implies$ **Norm #1:** $P^{(1)} = \{\text{POS}: 0.284618,\; \text{NEG}: 0.399981,\; \text{NEU}: 0.315401\}$. *(Chú ý: Lúc này `NEG` đang dẫn đầu!)*
 - **Bước 3 — Hậu xử lý Cảm xúc (`_apply_emotion_cues()`):**
   - Câu chứa emoji `😂` $\implies$ `has_laugh = True`, không có từ chửi thô (`has_harsh_insult = False`) $\implies$ `Enjoyment` được cộng: $0.0073 \times 1.15 + 0.05 = 0.058395$.
@@ -509,18 +573,24 @@ $$
 - **Bước 4 — 4 Luật Hậu xử lý Polarity & Chuẩn hóa #2:**
   - Luật 1 (Empathy): không kích hoạt.
   - **Luật 2 (Playful Laugh trên video hài `is_humor_media=True`):**
-    $$P(\text{NEG}) \leftarrow 0.399981 \times 0.70 = 0.279987$$
-    $$P(\text{POS}) \leftarrow 0.284618 \times 1.15 + 0.04 = 0.367311$$
-    $$P(\text{NEU}) = 0.315401$$
+
+$$
+\begin{aligned}
+P(\text{NEG}) &\leftarrow 0.399981 \times 0.70 = 0.279987 \\
+P(\text{POS}) &\leftarrow 0.284618 \times 1.15 + 0.04 = 0.367311 \\
+P(\text{NEU}) &= 0.315401
+\end{aligned}
+$$
+
   - Luật 3 & Luật 4: không kích hoạt (`emo_label = Sadness`).
-  - Tổng $= 0.962699 \implies$ **Norm #2:** **`POS: 0.3815`**, **`NEG: 0.2909`**, **`NEU: 0.3276`** $\implies$ **`polarity_label = POS` (`38.15%`)**! *(Khớp 100% 4 chữ số thập phân với `outputs/verify_vi_hybrid_gpu/detailed_model_outputs.csv` dòng `stt=2`)*
+  - Tổng $= 0.962699 \implies$ **Norm #2:** **`POS: 0.3815`**, **`NEG: 0.2909`**, **`NEU: 0.3276`** $\implies$ **`polarity_label = POS` (`38.15%`)**! *(Khớp 100% 4 chữ số thập phân với `outputs/7712874877576891669/detailed_model_outputs.csv` dòng `stt=2`.)*
 - **Bước 5 — Điểm số & Cờ rà soát:**
   - $\text{margin} = 0.3815 - 0.3276 = 0.0539$; `Sadness` $\ge 0.60 \implies \text{nudge} = -0.03 \times 0.8864 = -0.026592$.
   - $\text{raw} = (0.3815 - 0.2909)(0.65 + 0.35 \times 0.0539) - 0.026592 = 0.034007 < 0.16$.
   - Vì `pol_label == POS`, khóa chặn dưới vào dải `[+0.16, +1.0]` $\implies$ **`polarity_score = +0.16`**.
   - `context_alignment = "Ít liên quan / Bình luận ngoài lề"`, **`needs_review = True`** (vì `PhoBERT (NEU) != ViSoBERT (POS)` và `pol_conf = 0.3815 < 0.65`).
 
-### 9.2. Ví dụ 2 — Bình luận Tiếng Anh thật từ `outputs/verify_en_hybrid/` (`stt = 5`)
+### 9.2. Ví dụ 2 — Bình luận Tiếng Anh thật từ video `data/7696041184199806222/` (`comment_id = 7698657422457635597`)
 
 - **Dữ liệu bình luận (`comment_id = 7698657422457635597`):**
   - Nguyên văn / `cleaned_text` / `segmented_text`: `"I fucking love my city man"`
@@ -529,16 +599,22 @@ $$
   - `Twitter-RoBERTa`: `POS=0.9708, NEG=0.0125, NEU=0.0167` $\to$ `POS`, $\text{margin} = 0.9541$, $\text{sharpness} = 1.35 \implies w_{\text{Rob}} = 0.60 \times 1.35 = \mathbf{0.810000}$
   - `ML Meta-Ensemble (EN)`: `POS=0.2892, NEU=0.1338, NEG=0.5770` $\to$ `NEG` *(ML cổ điển bị từ `"fucking"` kéo sang `NEG`)*, $\text{margin} = 0.2878$, $\text{sharpness} = 0.55 + 0.2878 = 0.8378 \implies w_{\text{ML}} = 0.25 \times 0.8378 = \mathbf{0.209450}$
   - `Lexicon (EN)`: Từ `"fucking"` thuộc `_EN_INTENSIFIERS_HIGH` ($\times 1.35$) đứng ngay trước `"love"` ($w_0 = 1.6$) $\implies S_{\text{pos}} = 1.6 \times 1.35 = 2.16, \; S_{\text{neg}} = 0.0$. Qua `_to_probs()`: `POS=0.8241, NEG=0.0687, NEU=0.1072` $\to$ `POS`, $\text{margin} = 0.7169$, $\text{sharpness} = 1.2669 \implies w_{\text{Lex}} = 0.15 \times 1.2669 = \mathbf{0.190035}$
-  - `DistilRoBERTa-Emotion`: `Anger=0.8240` (từ batch inference trong CSV), `Enjoyment=0.0832`, ... $\implies$ `_apply_emotion_cues()` không có cue nào $\implies$ **`Anger` (`Tức giận`, `82.40%`)**.
+  - `DistilRoBERTa-Emotion`: `Anger=0.8240` (từ batch inference), `Enjoyment=0.0832`, ... $\implies$ `_apply_emotion_cues()` không có cue nào $\implies$ **`Anger` (`Tức giận`, `82.40%`)**.
 - **Bước 2 — Tổ hợp có trọng số & Chuẩn hóa #1:**
-  $$\text{raw}(\text{POS}) = 0.81(0.9708) + 0.20945(0.2892) + 0.190035(0.8241) = 1.003529$$
-  $$\text{raw}(\text{NEG}) = 0.81(0.0125) + 0.20945(0.5770) + 0.190035(0.0687) = 0.144033$$
-  $$\text{raw}(\text{NEU}) = 0.81(0.0167) + 0.20945(0.1338) + 0.190035(0.1072) = 0.061923$$
+
+$$
+\begin{aligned}
+\text{raw}(\text{POS}) &= 0.81(0.9708) + 0.20945(0.2892) + 0.190035(0.8241) = 1.003529 \\
+\text{raw}(\text{NEG}) &= 0.81(0.0125) + 0.20945(0.5770) + 0.190035(0.0687) = 0.144033 \\
+\text{raw}(\text{NEU}) &= 0.81(0.0167) + 0.20945(0.1338) + 0.190035(0.1072) = 0.061923
+\end{aligned}
+$$
+
   Tổng $= 1.209485 \implies$ **Norm #1:** **`POS: 0.8297`**, **`NEG: 0.1191`**, **`NEU: 0.0512`**.
 - **Bước 3 — Kiểm tra 4 Luật Hậu xử lý & Norm #2:**
   - Luật 1, 2, 3: không kích hoạt.
   - **Luật 4 (Emotion–Polarity):** Dù `emo_label = Anger` (`0.8240 >= 0.60`), **nhưng `lex_res["scores"]["NEG"] = 0.0687 < 0.55`**! Nhờ chốt chặn kép từ `Lexicon` (hiểu rằng `"fucking love"` là nhấn mạnh tích cực chứ không phải chửi bới), Luật 4 **không phạt oan `POS` thành `NEG`**!
-  - **Norm #2:** giữ nguyên **`POS: 0.8297` (`82.97%`), `NEG: 0.1191`, `NEU: 0.0512`** *(khớp 100% 4 chữ số thập phân với `outputs/verify_en_hybrid/detailed_model_outputs.csv` dòng `stt=5`)*.
+  - **Norm #2:** giữ nguyên **`POS: 0.8297` (`82.97%`), `NEG: 0.1191`, `NEU: 0.0512`**.
 - **Bước 4 — Điểm số & Cờ rà soát:**
   - $\text{margin} = 0.8297 - 0.1191 = 0.7106$; `Anger >= 0.55` $\implies \text{nudge} = -0.06 \times 0.8240 = -0.04944$.
   - $\text{raw} = (0.8297 - 0.1191)(0.65 + 0.35 \times 0.7106) - 0.04944 = 0.63862 - 0.04944 = 0.58918 \approx \mathbf{+0.5892}$.
@@ -550,7 +626,7 @@ Số liệu thời gian thực tế trích từ báo cáo kiểm chứng trên m
 
 | Kịch bản chạy | Lệnh CLI | Thời gian GĐ 3 | Tổng thời gian | Khi nào nên dùng |
 | :--- | :--- | :---: | :---: | :--- |
-| **Hybrid GPU mặc định** *(Core Top-5 + DL)* | `--engine hybrid` | **`5.814s`** *(warm)* / `10.259s` *(cold)* | **`13.937s`** *(warm)* | **Khuyến nghị mặc định** cho cả VI và EN (`verify_en_hybrid`: GĐ 3 `13.580s`, tổng `19.165s`). |
+| **Hybrid GPU mặc định** *(Core Top-5 + DL)* | `--engine hybrid` | **`4.130s`** *(7712874877576891669)* / `5.814s–10.259s` *(tổng quát)* | **`9.594s`** *(7712874877576891669)* | **Khuyến nghị mặc định** cho cả VI và EN (tập EN `7696041184199806222`: GĐ 3 ~`6.97s–13.58s`). |
 | **Hybrid CPU** | `--engine hybrid --device cpu` | `11.346s` | `19.665s` | Máy không có GPU hoặc muốn nhường 100% VRAM; thêm `--cpu-quantize` để nén INT8. |
 | **Thuần Classical ML** *(0% Deep Learning)* | `--engine classical` | **`2.003s`** | **`9.529s`** | Xử lý lô lớn hàng chục nghìn bình luận, môi trường thiếu PyTorch/VRAM hoặc cần tốc độ tối đa. |
 | **Hybrid Full Models** *(10+1 & 6+1)* | `--engine hybrid --full-models` | `9.105s` | `17.545s` | Cần so sánh/nghiên cứu học thuật đủ cả 10 mô hình Polarity (`NB`, `CNB`, `RBF-SVM`, `RF`, `HistGB`) và 6 mô hình ML Emotion. |

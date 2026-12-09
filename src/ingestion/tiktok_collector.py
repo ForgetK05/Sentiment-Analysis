@@ -1774,7 +1774,7 @@ def collect_tiktok_post(
             )
             if collect_comments:
                 print(
-                    f"[Chuẩn bị dữ liệu] Đã tải video xong, chờ nhẹ rồi thu thập bình luận vào {raw_csv_path}..."
+                    f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Đã tải video xong, chờ nhẹ rồi thu thập bình luận vào {raw_csv_path}..."
                 )
                 time.sleep(1.2)
                 _, crawled_csv = crawl_tiktok_comments(
@@ -1808,7 +1808,7 @@ def collect_tiktok_post(
     if http_photo is not None:
         bundle = _build_photo_bundle(url, post_data_dir, http_photo)
         if collect_comments and crawled_csv is None:
-            print(f"[Chuẩn bị dữ liệu] Đang thu thập bình luận vào {raw_csv_path}...")
+            print(f"[Giai đoạn 0 — Chuẩn bị dữ liệu] Đang thu thập bình luận vào {raw_csv_path}...")
             _, crawled_csv = crawl_tiktok_comments(
                 url=bundle.resolved_url,
                 output_csv=raw_csv_path,
