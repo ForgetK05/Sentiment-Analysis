@@ -1,7 +1,7 @@
 # Tài liệu Giải thích Chi tiết Cấu trúc, Cách hoạt động & Từ điển Dữ liệu Dự án
 
 > **Đối tượng dự án:** Hệ thống Phân tích Cảm xúc Bình luận TikTok Song ngữ (`vi` / `en`) Đa phương thức (`e:\A\Sentiment-Analysis`).
-> **Nguyên tắc kiến trúc cốt lõi:** Chỉ dùng mô hình AI tạo sinh (**Gemma 4 E2B** / fallback Gemini API) tại **Đầu vào** (đọc ngữ cảnh video/ảnh) và **Đầu ra** (tùy chọn **đối chiếu & so sánh độc lập**, giữ nguyên kết quả thực tế Giai đoạn 3); toàn bộ phần lõi ở giữa vận hành theo **Kiến trúc 3 tầng** (**Deep Learning chuyên biệt** `PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `DistilRoBERTa` + **Classical ML Meta-Ensemble v4** mặc định Top-5 lõi hoặc `--full-models` cho đủ 10+1 thuộc 4 họ thuật toán chuẩn + **Từ điển & Luật song ngữ**) qua **Confidence-Weighted Ensemble**, tự động tối ưu phần cứng đa nền tảng qua `src/runtime_profile.py` (`--device auto`) và hỗ trợ `--engine hybrid | classical`. Xem phân tích toán học & truy vết số học chi tiết tại [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md).
+> **Nguyên tắc kiến trúc cốt lõi:** Chỉ dùng mô hình AI tạo sinh (**Gemma 4 E2B** / fallback Gemini API) tại **Đầu vào** (đọc ngữ cảnh video/ảnh) và **Đầu ra** (tùy chọn **đối chiếu & so sánh độc lập**, giữ nguyên kết quả thực tế Giai đoạn 3); toàn bộ phần lõi ở giữa vận hành theo **Kiến trúc 3 tầng** (**Deep Learning chuyên biệt** `PhoBERT`, `ViSoBERT`, `Twitter-RoBERTa`, `DistilRoBERTa` + **Classical ML Meta-Ensemble v4** mặc định Top-5 lõi hoặc `--full-models` cho đủ 10+1 thuộc 4 họ thuật toán chuẩn + **Từ điển & Luật song ngữ**) qua **Confidence-Weighted Ensemble**, tự động tối ưu phần cứng đa nền tảng qua `src/runtime_profile.py` (`--device auto`) và hỗ trợ `--engine hybrid | classical`.
 
 ---
 
@@ -87,7 +87,6 @@ e:\A\Sentiment-Analysis\
 ├── .env                                  # (Tùy chọn, trong .gitignore) Cấu hình GEMINI_API_KEY / GEMINI_MODEL / GEMINI_FALLBACK_MODELS dự phòng
 ├── requirements.txt                      # Danh sách 24 thư viện Python yêu cầu (bao gồm python-dotenv>=1.0.0, scipy>=1.11.0, hf_xet>=1.8.0)
 ├── README.md                             # Hướng dẫn cài đặt và sử dụng nhanh
-├── STAGE3_DEEP_DIVE.md                   # Tài liệu chuyên sâu toán học & thực nghiệm Giai đoạn 3 (9 phần, kèm 2 truy vết số học)
 ├── SETUP_LOCAL_AI.md                     # Hướng dẫn chi tiết thiết lập Local AI (Docker Ollama), Gemini API Fallback & phiên Edge
 └── Bao_Cao_Du_An_Sentiment_Analysis.docx # Báo cáo đồ án chuẩn học thuật Word (.docx)
 ```
@@ -289,8 +288,6 @@ Lấy đúng 1 bình luận thật từ lượt chạy video tiếng Việt **`7
 | `extract_keywords_tfidf(...)`                     | Hàm                        | Dùng `TfidfVectorizer(ngram_range=(1, 2))` trên tập `ml_text` (đã loại stopword song ngữ Việt–Anh) để lấy Top 10 từ khóa cho 3 nhóm: `overall`, `positive`, `negative`.                                                                                                                                                                                                   |
 
 ### 3.6. `src/models/classical_ml.py` (3.019 dòng) — Giai đoạn 3A: Classical ML v4 (4 họ thuật toán chuẩn + Smart OOF Meta-Ensemble) & Từ điển song ngữ
-
-*(Xem chi tiết toán học, lưới siêu tham số và bảng benchmark đầy đủ từng lớp tại [STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md).)*
 
 | Thành phần | Loại | Vai trò & logic hoạt động |
 | :--- | :--- | :--- |

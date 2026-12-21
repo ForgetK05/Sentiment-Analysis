@@ -49,8 +49,6 @@ Sentiment-Analysis/
 
 ## Tài liệu chi tiết
 
-- **[TASK_DIVISION_DEEP_DIVE.md](TASK_DIVISION_DEEP_DIVE.md):** Tài liệu giải phẫu chuyên sâu & ôn bảo vệ đồ án chia theo đúng nhiệm vụ của **3 thành viên** (Nhật Anh `GĐ 0, 2` • Kiên `GĐ 1, 3, lõi GĐ 4` • Dương `tích hợp GĐ 4, GĐ 5, điều phối`) kèm sơ đồ Data Contract, lý do thiết kế và bộ câu hỏi vấn đáp giả định (Q&A).
-- **[STAGE3_DEEP_DIVE.md](STAGE3_DEEP_DIVE.md):** Tài liệu chuyên sâu cấp độ học thuật giải phẫu toàn bộ **Giai đoạn 3** — Kiến trúc 3 tầng & `RuntimeProfile`, Feature Engineering v4 (`15` đặc trưng MXH + `SharedSVD`), toán học của cả 10+1 Polarity & 6+1 Emotion (4 họ thuật toán), Smart OOF Meta-Ensemble & cache tách lớp v4, bảng Benchmark thực nghiệm VI/EN, `BilingualLexiconScorer`, 5 mô hình Transformer, công thức tổ hợp/hậu xử lý và **2 ví dụ truy vết số học thực tế** (`VI` + `EN`).
 - **[ARCHITECTURE_AND_DATA_GUIDE.md](ARCHITECTURE_AND_DATA_GUIDE.md):** Giải thích toàn bộ cấu trúc mã nguồn (bao gồm `src/runtime_profile.py`, `src/models/llm_client.py`), luồng hoạt động End-to-End gồm **Giai đoạn 0 (Chuẩn bị dữ liệu) và 5 giai đoạn xử lý chính (`GĐ 1` → `GĐ 5`)**, từ điển dữ liệu đầu vào (`metadata.json`, `raw_comments.csv`, `media_context.json`, `audit_cache.json`) và giải mã chi tiết từng cột CSV/JSON, từng ô của 3 Dashboard PNG và 4 khu vực trong `report.html`.
 - **[SETUP_LOCAL_AI.md](SETUP_LOCAL_AI.md):** Hướng dẫn cài đặt chi tiết **Local AI (`Gemma 4 E2B` qua Docker Ollama)** tối ưu 4 GB VRAM, cấu hình **Google Gemini API Fallback & `.env`**, phiên trình duyệt `.browser_profile/tiktok_edge`, và môi trường `hand_env`.
 
