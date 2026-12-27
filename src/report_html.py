@@ -1,12 +1,24 @@
+"""Sinh báo cáo HTML tương tác tự chứa (offline) cho kết quả phân tích cảm xúc TikTok.
+
+Luồng xử lý chính:
+- Chuẩn hóa, thoát ký tự chống XSS và nhúng JSON an toàn vào thẻ `<script>`.
+- Dựng biểu đồ cột ngang và cột chồng SVG cho sắc thái, cảm xúc, mức độ bám sát video và độ tin cậy.
+- Tổng hợp thẻ kiến trúc 3 tầng, bảng so sánh mô hình, ma trận đồng thuận và benchmark offline.
+- Đóng gói dữ liệu Comment X-Ray (theo chuỗi bình luận gốc–trả lời) và ghi ra `report.html`.
+"""
+
 from __future__ import annotations
 
+# Thư viện chuẩn: thoát HTML chống XSS, tuần tự hóa JSON, thao tác đường dẫn và chú thích kiểu.
 import html
 import json
 from pathlib import Path
 from typing import Any, Sequence
 
+# Hằng số nhãn cảm xúc và siêu dữ liệu mô hình từ tầng Classical ML.
 from src.models.classical_ml import EMOTION_LABELS, EMOTION_VI_MAP, POLARITY_MODEL_META
 
+# Bảng màu ngữ nghĩa cho 7 nhãn cảm xúc dùng chung giữa biểu đồ SVG, thẻ mẫu và Comment X-Ray.
 EMOTION_COLOR_MAP: dict[str, str] = {
     "Enjoyment": "#22c55e",
     "Other": "#94a3b8",
@@ -17,12 +29,17 @@ EMOTION_COLOR_MAP: dict[str, str] = {
     "Anger": "#ef4444",
 }
 
+# Ánh xạ ngược từ nhãn cảm xúc tiếng Việt sang khóa tiếng Anh chuẩn để tra màu khi dữ liệu chỉ có nhãn VI.
 _EMOTION_VI_TO_KEY: dict[str, str] = {v: k for k, v in EMOTION_VI_MAP.items()}
 
+# Danh sách (tên hiển thị, tên thuộc tính trên đối tượng kết quả, tầng kiến trúc) cho phiếu bầu mô hình.
+# Thứ tự được giữ cố định từ nhánh Deep Learning, Classical ML đến Luật/Từ điển để hiển thị nhất quán trong X-Ray.
 _MODEL_VOTE_SPECS: tuple[tuple[str, str, str], ...] = (
+    # Tầng 1: Deep Learning (Transformer)
     ("PhoBERT (VI)", "pred_phobert", "dl"),
     ("ViSoBERT (Social VI)", "pred_visobert", "dl"),
     ("Twitter-RoBERTa (EN)", "pred_roberta", "dl"),
+    # Tầng 2: Classical ML (Meta-Ensemble và các mô hình cơ sở)
     ("ML Meta-Ensemble", "pred_ml_ensemble", "ml"),
     ("Logistic Regression", "pred_lr", "ml"),
     ("Ridge Classifier", "pred_ridge", "ml"),
@@ -34,43 +51,94 @@ _MODEL_VOTE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("RBF Kernel SVM", "pred_rbf_svm", "ml"),
     ("Random Forest", "pred_rf", "ml"),
     ("HistGradientBoosting", "pred_tree", "ml"),
+    # Tầng 3: Từ điển sắc thái song ngữ & luật
     ("Bilingual Lexicon + Rules", "pred_lexicon", "rule"),
 )
 
 
 def _esc(val: Any) -> str:
+    """Thoát ký tự HTML đặc biệt (kể cả dấu nháy) để chống XSS khi chèn dữ liệu động.
+
+    Args:
+        val: Giá trị bất kỳ cần đưa vào HTML hoặc thuộc tính thẻ.
+
+    Returns:
+        Chuỗi đã được escape an toàn; trả về chuỗi rỗng nếu `val` là None.
+    """
+    # Chuyển None thành chuỗi rỗng và bật quote=True để an toàn cả trong thuộc tính HTML.
     return html.escape(str(val if val is not None else ""), quote=True)
 
 
 def _safe_json_for_script(obj: Any) -> str:
+    """Tuần tự hóa đối tượng Python thành JSON an toàn khi nhúng trong thẻ `<script>`.
+
+    Args:
+        obj: Cấu trúc dữ liệu có thể tuần tự hóa bằng JSON.
+
+    Returns:
+        Chuỗi JSON gọn đã vô hiệu hóa `</script>` và ký tự phân tách dòng Unicode.
+    """
+    # Dùng ensure_ascii=False để giữ tiếng Việt gọn nhẹ, loại bỏ khoảng trắng thừa để giảm dung lượng HTML.
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    # Thoát `</` để ngăn đóng sớm thẻ <script>, đồng thời thoát U+2028/U+2029 gây lỗi parser JS cũ.
     return raw.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def _clean_feature_label(raw_feat: str) -> str:
+    """Đổi tiền tố kỹ thuật của đặc trưng TF-IDF/lexicon thành nhãn tiếng Việt dễ đọc.
+
+    Args:
+        raw_feat: Tên đặc trưng thô từ pipeline trích xuất (ví dụ `word_tfidf__hay`).
+
+    Returns:
+        Nhãn đã bỏ tiền tố nội bộ và thêm mô tả loại đặc trưng.
+    """
+    # Chuẩn hóa None/rỗng thành chuỗi trước khi kiểm tra tiền tố.
     s = str(raw_feat or "")
+    # Phân loại theo 3 nhóm đặc trưng: n-gram từ, n-gram ký tự và tín hiệu từ điển mạng xã hội.
     if s.startswith("word_tfidf__"):
         return f"Từ: {s[len('word_tfidf__'):]}"
     if s.startswith("char_tfidf__"):
         return f"Ký tự: {s[len('char_tfidf__'):]}"
     if s.startswith("social_lex__"):
         return f"Tín hiệu: {s[len('social_lex__'):]}"
+    # Giữ nguyên nếu đặc trưng không thuộc các tiền tố chuẩn.
     return s
 
 
 def _fmt_time(sec: Any) -> str:
+    """Định dạng thời gian thực thi (giây) sang `ms` hoặc `s` cho giao diện báo cáo.
+
+    Args:
+        sec: Số giây (int, float hoặc chuỗi số).
+
+    Returns:
+        Chuỗi định dạng (ví dụ `142.3 ms`, `3.45 s`) hoặc dấu `—` nếu thiếu/lỗi.
+    """
+    # Bỏ qua sớm giá trị trống để không làm nhiễu bảng so sánh.
     if sec is None or sec == "":
         return "—"
     try:
+        # Ép kiểu sang float để xử lý cả dữ liệu JSON dạng chuỗi số.
         val = float(sec)
     except (TypeError, ValueError):
         return "—"
+    # Dưới 1 giây thì quy đổi sang mili-giây để nhìn rõ chênh lệch giữa các mô hình nhanh.
     if val < 1.0:
         return f"{val * 1000.0:.1f} ms"
     return f"{val:.2f} s"
 
 
 def _row_ai_agreement(row: dict[str, Any]) -> float | None:
+    """Lấy tỷ lệ % đồng thuận với AI đối chiếu, hỗ trợ cả khóa mới và khóa cũ `gemma`.
+
+    Args:
+        row: Một dòng dữ liệu trong `model_comparison.polarity_models`.
+
+    Returns:
+        Giá trị phần trăm dạng float hoặc None nếu không có dữ liệu đối chiếu.
+    """
+    # Ưu tiên khóa tổng quát `*_vs_ai_pct`, sau đó fallback về tên khóa cũ `*_vs_gemma_pct`.
     val = row.get("agreement_vs_ai_pct")
     if val is None:
         val = row.get("agreement_vs_gemma_pct")
@@ -78,6 +146,15 @@ def _row_ai_agreement(row: dict[str, Any]) -> float | None:
 
 
 def _row_ai_macro_f1(row: dict[str, Any]) -> float | None:
+    """Lấy chỉ số Macro-F1 so với AI đối chiếu, tương thích khóa cũ `gemma`.
+
+    Args:
+        row: Một dòng dữ liệu trong bảng so sánh mô hình.
+
+    Returns:
+        Điểm Macro-F1 dạng float hoặc None nếu thiếu.
+    """
+    # Đọc khóa mới trước, fallback về khóa cũ để vẫn mở được artifact các lượt chạy trước.
     val = row.get("macro_f1_vs_ai")
     if val is None:
         val = row.get("macro_f1_vs_gemma")
@@ -85,6 +162,15 @@ def _row_ai_macro_f1(row: dict[str, Any]) -> float | None:
 
 
 def _row_ai_kappa(row: dict[str, Any]) -> float | None:
+    """Lấy hệ số Cohen's Kappa so với AI đối chiếu, tương thích khóa cũ `gemma`.
+
+    Args:
+        row: Một dòng dữ liệu trong bảng so sánh mô hình.
+
+    Returns:
+        Hệ số Kappa dạng float hoặc None nếu thiếu.
+    """
+    # Ưu tiên tên khóa mới, fallback sang khóa cũ khi báo cáo cũ dùng tên `gemma`.
     val = row.get("cohen_kappa_vs_ai")
     if val is None:
         val = row.get("cohen_kappa_vs_gemma")
@@ -92,6 +178,15 @@ def _row_ai_kappa(row: dict[str, Any]) -> float | None:
 
 
 def _is_reference_row(row: dict[str, Any]) -> bool:
+    """Kiểm tra dòng trong bảng so sánh có phải mốc tham chiếu LLM bên ngoài hay không.
+
+    Args:
+        row: Một dòng trong danh sách `polarity_models`.
+
+    Returns:
+        True nếu là dòng AI đối chiếu (reference), ngược lại là False.
+    """
+    # Nhận diện theo cả nhãn `tier` và danh sách `model_key` cố định của Gemma đối chiếu.
     return str(row.get("tier", "")) == "reference" or str(row.get("model_key", "")) in {
         "gemma4",
         "gemma4_emo",
@@ -99,16 +194,36 @@ def _is_reference_row(row: dict[str, Any]) -> bool:
 
 
 def _resolve_emotion_color(emotion_key_or_vi: str) -> str:
+    """Tra mã màu hex cho nhãn cảm xúc, chấp nhận cả khóa tiếng Anh và tên tiếng Việt.
+
+    Args:
+        emotion_key_or_vi: Tên cảm xúc (ví dụ `Enjoyment` hoặc `Vui vẻ / Hào hứng`).
+
+    Returns:
+        Mã màu hex tương ứng; mặc định `#94a3b8` nếu không khớp.
+    """
+    # Loại khoảng trắng thừa rồi thử tra trực tiếp theo khóa tiếng Anh trước.
     raw = str(emotion_key_or_vi or "").strip()
     if raw in EMOTION_COLOR_MAP:
         return EMOTION_COLOR_MAP[raw]
+    # Nếu đầu vào là nhãn tiếng Việt, ánh xạ ngược sang khóa chuẩn rồi lấy màu.
     mapped = _EMOTION_VI_TO_KEY.get(raw)
     if mapped and mapped in EMOTION_COLOR_MAP:
         return EMOTION_COLOR_MAP[mapped]
+    # Dùng màu xám trung tính làm fallback cho nhãn lạ.
     return "#94a3b8"
 
 
 def _tier_display_label(row: dict[str, Any]) -> str:
+    """Quy đổi `model_key`/`tier`/`family` thành tên tầng kiến trúc hiển thị trong bảng.
+
+    Args:
+        row: Dòng thông tin một mô hình.
+
+    Returns:
+        Nhãn tầng tiếng Việt (`Hệ thống chính`, `Deep Learning`, `Classical ML...`, `Từ điển & Luật`).
+    """
+    # Lấy khóa mô hình và tầng kiến trúc để phân nhánh thứ tự ưu tiên từ trên xuống dưới.
     m_key = str(row.get("model_key", ""))
     tier = str(row.get("tier", "base"))
     if tier == "system" or m_key == "system_main":
@@ -121,6 +236,7 @@ def _tier_display_label(row: dict[str, Any]) -> str:
         return "Classical ML (Tổ hợp)"
     if m_key == "lexicon":
         return "Từ điển & Luật"
+    # Các mô hình Classical ML đơn lẻ mặc định vào nhóm cơ sở.
     return "Classical ML (Cơ sở)"
 
 
@@ -132,33 +248,54 @@ def _svg_horizontal_bars(
     label_width: int = 148,
     value_width: int = 104,
 ) -> str:
-    """Render an offline responsive inline SVG horizontal bar chart."""
+    """Dựng biểu đồ cột ngang bằng SVG nội tuyến để hiển thị hoàn toàn offline.
+
+    Args:
+        items: Danh sách phần tử chứa `label`, `value`, tùy chọn `max_value`, `color`, `value_text`, `tooltip`.
+        width: Chiều rộng viewBox của SVG.
+        bar_height: Chiều cao mỗi thanh cột.
+        row_gap: Khoảng cách dọc giữa hai dòng liên tiếp.
+        label_width: Vùng dành cho nhãn bên trái.
+        value_width: Vùng dành cho số liệu bên phải.
+
+    Returns:
+        Chuỗi HTML `<svg>...</svg>` hoặc đoạn văn báo trống nếu `items` rỗng.
+    """
+    # Trả về thông báo ngắn nếu không có mục dữ liệu nào để vẽ.
     if not items:
         return "<p class='muted'>Không có dữ liệu biểu đồ.</p>"
 
+    # Tính toán tọa độ khung vẽ (trục thanh nền, khoảng đệm trên/dưới và tổng chiều cao SVG).
     row_step = bar_height + row_gap
     pad_top = 8
     pad_bottom = 6
     track_x = label_width + 8
+    # Giữ bề rộng tối thiểu 80px để thanh biểu đồ không bị bẹp khi nhãn quá dài.
     track_w = max(80, width - track_x - value_width - 8)
     height = pad_top + len(items) * row_step - row_gap + pad_bottom
+    # Xác định mẫu số lớn nhất làm thang chung; chặn dưới ở 1.0 để tránh chia cho 0.
     max_val = max((float(it.get("max_value") or it.get("value") or 0.0) for it in items), default=1.0)
     if max_val <= 0:
         max_val = 1.0
 
     rows_svg: list[str] = []
+    # Tạo một nhóm `<g>` cho mỗi dòng gồm tooltip, nhãn trái, thanh nền, thanh giá trị và số liệu phải.
     for idx, it in enumerate(items):
         y = pad_top + idx * row_step
         val = max(0.0, float(it.get("value") or 0.0))
         local_max = float(it.get("max_value") or max_val) or 1.0
+        # Giới hạn tỷ lệ trong [0, 1] để thanh màu không tràn khỏi rãnh nền.
         ratio = max(0.0, min(1.0, val / local_max))
         fill_w = round(track_w * ratio, 1)
+        # Giữ độ rộng tối thiểu 3px cho giá trị dương rất nhỏ để người đọc vẫn nhìn thấy thanh.
         if val > 0 and fill_w < 3.0:
             fill_w = 3.0
+        # Thoát HTML cho toàn bộ text và màu để tránh chèn mã qua nhãn dữ liệu.
         color = _esc(it.get("color") or "#3b82f6")
         label = _esc(it.get("label") or "")
         val_txt = _esc(it.get("value_text") or f"{val:.1f}")
         tooltip = _esc(it.get("tooltip") or f"{it.get('label', '')}: {it.get('value_text', '')}")
+        # Canh dọc chữ theo đường cơ sở xấp xỉ giữa thanh.
         text_y = y + bar_height * 0.68
         rows_svg.append(
             f'<g>'
@@ -171,6 +308,7 @@ def _svg_horizontal_bars(
             f'</g>'
         )
 
+    # Gói toàn bộ nhóm dòng trong thẻ SVG co giãn theo chiều rộng container.
     return (
         f'<svg class="svg-chart" viewBox="0 0 {width} {height}" width="100%" '
         f'role="img" aria-label="Biểu đồ cột ngang">'
@@ -180,11 +318,20 @@ def _svg_horizontal_bars(
 
 
 def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
-    """Render confidence buckets stacked by POS/NEU/NEG as an inline SVG."""
+    """Dựng biểu đồ cột chồng SVG cho các mức độ tin cậy, tách màu theo POS/NEU/NEG.
+
+    Args:
+        conf_dist: Từ điển chứa danh sách `buckets` (mỗi bucket có `label`, `pos`, `neu`, `neg`, `total`).
+
+    Returns:
+        Chuỗi HTML `<svg>...</svg>` hoặc đoạn văn thông báo nếu chưa có dữ liệu.
+    """
+    # Đọc danh sách nhóm độ tin cậy và thoát sớm khi trống.
     buckets = list((conf_dist or {}).get("buckets") or [])
     if not buckets:
         return "<p class='muted'>Chưa có dữ liệu phân bố độ tin cậy.</p>"
 
+    # Khởi tạo kích thước bố cục cố định để khớp tỷ lệ với 3 biểu đồ còn lại ở Mục 1.
     width = 520
     bar_height = 22
     row_gap = 14
@@ -197,23 +344,28 @@ def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
     row_step = bar_height + row_gap
     height = pad_top + len(buckets) * row_step - row_gap + pad_bottom
 
+    # Tính tổng mẫu (mẫu số %) và kích thước bucket lớn nhất (chuẩn hóa chiều dài thanh).
     grand_total = sum(int(b.get("total", 0) or 0) for b in buckets) or 1
     max_bucket = max((int(b.get("total", 0) or 0) for b in buckets), default=1) or 1
 
     rows_svg: list[str] = []
+    # Lặp từng nhóm độ tin cậy để chia bề rộng thanh theo tỷ lệ POS -> NEU -> NEG.
     for idx, b in enumerate(buckets):
         y = pad_top + idx * row_step
         pos_c = int(b.get("pos", 0) or 0)
         neu_c = int(b.get("neu", 0) or 0)
         neg_c = int(b.get("neg", 0) or 0)
+        # Ưu tiên trường `total` có sẵn, nếu thiếu thì cộng từ 3 sắc thái.
         tot = int(b.get("total", 0) or (pos_c + neu_c + neg_c))
         pct_all = round(tot * 100.0 / grand_total, 1)
         scale_w = track_w * (tot / max_bucket)
 
+        # Quy đổi số lượng từng sắc thái thành bề rộng đoạn màu bên trong thanh đã scale.
         w_pos = (scale_w * pos_c / tot) if tot > 0 else 0.0
         w_neu = (scale_w * neu_c / tot) if tot > 0 else 0.0
         w_neg = (scale_w * neg_c / tot) if tot > 0 else 0.0
 
+        # Xếp nối tiếp 3 đoạn trên cùng trục hoành.
         x_pos = track_x
         x_neu = x_pos + w_pos
         x_neg = x_neu + w_neu
@@ -221,6 +373,7 @@ def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
         tooltip = _esc(f"{b.get('label', '')}: {tot} ({pct_all}%) — POS {pos_c} | NEU {neu_c} | NEG {neg_c}")
         text_y = y + bar_height * 0.68
 
+        # Khởi tạo thanh nền xám rồi chỉ vẽ các đoạn có số lượng > 0.
         segs = [
             f'<rect x="{track_x}" y="{y}" width="{track_w}" height="{bar_height}" rx="6" fill="#f1f5f9" />'
         ]
@@ -241,6 +394,7 @@ def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
             f'</g>'
         )
 
+    # Trả về khối SVG đầy đủ kèm aria-label mô tả.
     return (
         f'<svg class="svg-chart" viewBox="0 0 {width} {height}" width="100%" '
         f'role="img" aria-label="Phân bố độ tin cậy theo sắc thái">'
@@ -250,6 +404,15 @@ def _svg_confidence_stacked_bars(conf_dist: dict[str, Any] | None) -> str:
 
 
 def _fallback_confidence_distribution(analyzed: Sequence[Any]) -> dict[str, Any]:
+    """Tự tính phân bố độ tin cậy và tỷ lệ đồng thuận nhánh khi summary không có sẵn.
+
+    Args:
+        analyzed: Danh sách đối tượng bình luận đã phân tích.
+
+    Returns:
+        Từ điển gồm `buckets` (3 ngưỡng tin cậy) và `branch_agreement_pct`.
+    """
+    # Định nghĩa 3 nhóm ngưỡng độ tin cậy chuẩn khớp với giao diện cảnh báo rà soát.
     buckets = [
         {"key": "high", "label": "Cao (≥80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
         {"key": "medium", "label": "Trung bình (65–80%)", "pos": 0, "neu": 0, "neg": 0, "total": 0},
@@ -257,6 +420,7 @@ def _fallback_confidence_distribution(analyzed: Sequence[Any]) -> dict[str, Any]
     ]
     agree_cnt = 0
     comparable_cnt = 0
+    # Duyệt từng bình luận để cộng dồn vào bucket và so nhãn nhánh chính với nhãn cuối.
     for a in analyzed:
         conf = float(getattr(a, "polarity_confidence", 0.0) or 0.0)
         if conf >= 0.80:
@@ -274,6 +438,7 @@ def _fallback_confidence_distribution(analyzed: Sequence[Any]) -> dict[str, Any]
             bucket["neu"] += 1
         bucket["total"] += 1
 
+        # So sánh nhánh ưu tiên (Deep Learning trước, fallback Classical ML Ensemble) với nhãn hệ thống cuối.
         branch_pred = str(
             getattr(a, "pred_dl_primary", "") or getattr(a, "pred_ml_ensemble", "") or ""
         )
@@ -282,6 +447,7 @@ def _fallback_confidence_distribution(analyzed: Sequence[Any]) -> dict[str, Any]
             if branch_pred == pol:
                 agree_cnt += 1
 
+    # Chặn chia cho 0 khi không có nhánh nào để đối chiếu.
     branch_pct = round(agree_cnt * 100.0 / comparable_cnt, 2) if comparable_cnt > 0 else 0.0
     return {"buckets": buckets, "branch_agreement_pct": branch_pct}
 
@@ -290,7 +456,16 @@ def _compute_agreement_matrix(
     analyzed: Sequence[Any],
     pol_rows: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Tính ma trận % trùng nhãn giữa các mô hình đã chạy trên video."""
+    """Tính ma trận % trùng nhãn giữa các mô hình đã thực sự chạy trên video.
+
+    Args:
+        analyzed: Danh sách bình luận đã có thuộc tính `pred_*`.
+        pol_rows: Các dòng mô hình trong bảng so sánh (dùng xác định mô hình hoạt động).
+
+    Returns:
+        Từ điển `{"labels": [...], "matrix": [[float | None, ...], ...]}`.
+    """
+    # Ánh xạ từ `model_key` sang (nhãn ngắn trên trục heatmap, thuộc tính dự đoán trên bình luận).
     attr_by_key = {
         "tfidf_nb": ("NB", "pred_nb"),
         "tfidf_cnb": ("CNB", "pred_cnb"),
@@ -311,12 +486,14 @@ def _compute_agreement_matrix(
     }
     active_cols: list[tuple[str, list[str]]] = []
     seen_keys: set[str] = set()
+    # Thu thập cột dự đoán của từng mô hình có dữ liệu, loại bỏ khóa trùng hoặc ngoài bảng ánh xạ.
     for row in pol_rows:
         key = str(row.get("model_key", ""))
         if key in seen_keys or key not in attr_by_key:
             continue
         short_lbl, attr = attr_by_key[key]
         vals = [str(getattr(a, attr, "") or "") for a in analyzed]
+        # Với báo cáo cũ chưa ghi riêng pred_phobert/pred_roberta, lấy lại từ pred_dl_primary theo đúng ngôn ngữ.
         if not any(vals) and key in {"phobert", "roberta"}:
             target_lang = "vi" if key == "phobert" else "en"
             vals = [
@@ -325,20 +502,24 @@ def _compute_agreement_matrix(
                 else ""
                 for a in analyzed
             ]
+        # Chỉ đưa mô hình vào ma trận nếu có ít nhất một dự đoán khác rỗng.
         if any(vals):
             seen_keys.add(key)
             active_cols.append((short_lbl, vals))
 
+    # Cần tối thiểu 2 mô hình mới tạo được ma trận so sánh cặp.
     if len(active_cols) < 2:
         return {"labels": [], "matrix": []}
 
     labels = [lbl for lbl, _ in active_cols]
     matrix: list[list[float | None]] = []
+    # Tính tỷ lệ % trùng nhãn trên giao các bình luận mà cả hai mô hình cùng có dự đoán.
     for _, vals_a in active_cols:
         row_out: list[float | None] = []
         for _, vals_b in active_cols:
             pairs = [(a, b) for a, b in zip(vals_a, vals_b) if a and b]
             if not pairs:
+                # Trả về None cho cặp khác ngôn ngữ không giao nhau (ví dụ PhoBERT và RoBERTa).
                 row_out.append(None)
             else:
                 same = sum(1 for a, b in pairs if a == b)
@@ -351,13 +532,23 @@ def _build_branch_summary_cards(
     report: dict[str, Any],
     analyzed: Sequence[Any],
 ) -> list[dict[str, Any]]:
-    """Build 3-4 clean architectural branch summary cards for Section 4."""
+    """Tạo tối đa 4 thẻ tóm tắt theo từng tầng kiến trúc để hiển thị ở đầu Mục 4.
+
+    Args:
+        report: Toàn bộ dictionary báo cáo đầu ra từ pipeline.
+        analyzed: Danh sách bình luận đã phân tích (dùng tính phân bố nhánh DL khi cần).
+
+    Returns:
+        Danh sách dictionary dữ liệu thẻ cho Hệ thống chính, Tầng 1 DL, Tầng 2 ML Ensemble và Tầng 3 Lexicon.
+    """
+    # Loại bỏ dòng AI tham chiếu để các thẻ chỉ phản ánh nhánh thực thi của hệ thống.
     comp = report.get("model_comparison") or {}
     pol_rows = [r for r in (comp.get("polarity_models") or []) if not _is_reference_row(r)]
     by_key = {str(r.get("model_key", "")): r for r in pol_rows}
 
     cards: list[dict[str, Any]] = []
 
+    # Thẻ 1: Hệ thống chính (tổ hợp cuối cùng).
     sys_row = by_key.get("system_main")
     if sys_row:
         cards.append(
@@ -376,12 +567,14 @@ def _build_branch_summary_cards(
             }
         )
 
+    # Thẻ 2: Tầng 1 — gộp các mô hình Deep Learning chạy trên VI/EN thành một thẻ tổng quan.
     dl_rows = [
         r for r in pol_rows if str(r.get("model_key", "")) in {"phobert", "visobert", "roberta"}
     ]
     if dl_rows:
         dl_names = " + ".join(str(r.get("model", "")) for r in dl_rows)
         dl_time = sum(float(r.get("inference_time_sec") or 0.0) for r in dl_rows)
+        # Ưu tiên nhãn nhánh DL chính theo từng bình luận để không đếm trùng một câu chạy cả PhoBERT lẫn ViSoBERT.
         primary_preds = [
             str(
                 getattr(a, "pred_dl_primary", "")
@@ -398,11 +591,13 @@ def _build_branch_summary_cards(
             neu_pct = round(sum(1 for p in valid_dl if p == "NEU") * 100.0 / n_dl, 2)
             neg_pct = round(sum(1 for p in valid_dl if p == "NEG") * 100.0 / n_dl, 2)
         else:
+            # Fallback sang số liệu dòng DL đầu tiên nếu đối tượng analyzed không chứa dự đoán DL chi tiết.
             ref_dl = dl_rows[0]
             n_dl = int(ref_dl.get("total_comments", 0) or 0)
             pos_pct = float(ref_dl.get("pos_pct", 0.0))
             neu_pct = float(ref_dl.get("neu_pct", 0.0))
             neg_pct = float(ref_dl.get("neg_pct", 0.0))
+        # Tính trung bình % khớp AI trên các mô hình DL có số liệu đối chiếu.
         ag_vals = [ag for ag in (_row_ai_agreement(r) for r in dl_rows) if ag is not None]
         cards.append(
             {
@@ -420,6 +615,7 @@ def _build_branch_summary_cards(
             }
         )
 
+    # Thẻ 3: Tầng 2 — Classical ML Meta-Ensemble (out-of-fold stacking).
     ens_row = by_key.get("ml_ensemble")
     if ens_row:
         cards.append(
@@ -438,6 +634,7 @@ def _build_branch_summary_cards(
             }
         )
 
+    # Thẻ 4: Tầng 3 — bộ từ điển sắc thái song ngữ kết hợp luật phủ định/tăng cường.
     lex_row = by_key.get("lexicon")
     if lex_row:
         cards.append(
@@ -460,11 +657,21 @@ def _build_branch_summary_cards(
 
 
 def _build_submodel_cards_data(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Chuẩn bị dữ liệu thẻ cho các mô hình Classical ML cơ sở trong vùng thu gọn Mục 4.
+
+    Args:
+        report: Dictionary báo cáo tổng thể chứa benchmark offline và bảng so sánh.
+
+    Returns:
+        Danh sách dictionary mô tả từng mô hình ML con kèm điểm Macro-F1 trên tập test chuẩn.
+    """
     summary = report.get("sentiment_summary") or {}
     benchmark = summary.get("classical_ml_benchmark") or {}
     lang_counts = summary.get("language_counts") or {}
+    # Chọn ngôn ngữ chiếm đa số trong video để lấy đúng điểm benchmark offline hiển thị trên thẻ.
     dom_lang = "vi" if int(lang_counts.get("vi", 0) or 0) >= int(lang_counts.get("en", 0) or 0) else "en"
     if dom_lang not in benchmark and benchmark:
+        # Nếu benchmark không có ngôn ngữ đa số thì fallback sang khóa ngôn ngữ đầu tiên sẵn có.
         dom_lang = next(iter(benchmark.keys()))
     pol_bench = (benchmark.get(dom_lang) or {}).get("polarity_models") or {}
 
@@ -472,6 +679,7 @@ def _build_submodel_cards_data(report: dict[str, Any]) -> list[dict[str, Any]]:
     pol_rows = comp.get("polarity_models") or []
 
     cards: list[dict[str, Any]] = []
+    # Lọc chỉ giữ các mô hình Classical ML đơn lẻ (bỏ hệ thống chính, DL, ensemble, lexicon và AI tham chiếu).
     for row in pol_rows:
         m_key = str(row.get("model_key", ""))
         if _is_reference_row(row) or m_key in {"system_main", "ml_ensemble", "lexicon", "phobert", "visobert", "roberta"}:
@@ -499,7 +707,18 @@ def _build_submodel_cards_data(report: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _has_meaningful_disagreement(a: Any) -> bool:
-    """Flag disagreement only across major branches or DL models, not weak-model noise."""
+    """Xác định bình luận có bất đồng đáng chú ý giữa các nhánh chính hay không.
+
+    Chỉ gắn cờ khi các nhánh lớn (Deep Learning, Classical ML Meta-Ensemble, Hệ thống chính)
+    hoặc cặp ViSoBERT vs PhoBERT lệch nhãn, nhằm tránh nhiễu từ các mô hình cơ sở yếu.
+
+    Args:
+        a: Đối tượng bình luận đã phân tích.
+
+    Returns:
+        True nếu có ít nhất hai nhãn khác nhau giữa các nhánh chính/cặp Transformer tiếng Việt.
+    """
+    # Đọc nhãn của Hệ thống chính, nhánh DL chính, ML Meta-Ensemble và hai mô hình Transformer VI.
     sys_lbl = str(getattr(a, "polarity_label", "") or "").strip()
     dl_primary = str(
         getattr(a, "pred_dl_primary", "")
@@ -511,9 +730,11 @@ def _has_meaningful_disagreement(a: Any) -> bool:
     visobert = str(getattr(a, "pred_visobert", "") or "").strip()
     phobert = str(getattr(a, "pred_phobert", "") or "").strip()
 
+    # Loại bỏ chuỗi rỗng; nếu tập nhãn giữa 3 nhánh có >1 phần tử thì coi là bất đồng.
     branch_labels = {lbl for lbl in (dl_primary, ml_ens, sys_lbl) if lbl}
     if len(branch_labels) > 1:
         return True
+    # Bổ sung kiểm tra chênh lệch trực tiếp giữa ViSoBERT và PhoBERT khi cả hai cùng chạy.
     if visobert and phobert and visobert != phobert:
         return True
     return False
@@ -523,10 +744,24 @@ def _build_xray_items(
     analyzed: Sequence[Any],
     audits: Sequence[Any],
 ) -> list[dict[str, Any]]:
+    """Đóng gói danh sách bình luận cho bảng Comment X-Ray theo chuỗi gốc–trả lời.
+
+    Sắp xếp bình luận gốc giảm dần theo lượt thích, đặt reply ngay sau bình luận cha tương ứng
+    và dồn reply mồ côi xuống cuối. Đồng thời gộp phiếu bầu mô hình theo 3 tầng và kết quả AI đối chiếu.
+
+    Args:
+        analyzed: Danh sách bình luận đã phân tích.
+        audits: Danh sách bản ghi đối chiếu AI (ánh xạ qua `comment_index`).
+
+    Returns:
+        Danh sách dictionary phẳng sẵn sàng tuần tự hóa JSON cho JavaScript.
+    """
+    # Lập chỉ mục đối chiếu AI theo vị trí gốc của bình luận trước khi sắp xếp lại thứ tự hiển thị.
     audit_map = {int(getattr(g, "comment_index", -1)): g for g in (audits or [])}
     roots: list[tuple[int, Any]] = []
     replies_by_parent: dict[str, list[tuple[int, Any]]] = {}
     orphan_replies: list[tuple[int, Any]] = []
+    # Tách bình luận thành 3 nhóm: gốc, trả lời có parent_id, và trả lời không xác định được cha.
     for index, comment in enumerate(analyzed):
         parent_id = str(getattr(comment, "parent_comment_id", "") or "").strip()
         is_reply = bool(getattr(comment, "is_reply", False)) or bool(parent_id)
@@ -537,11 +772,13 @@ def _build_xray_items(
         else:
             orphan_replies.append((index, comment))
 
+    # Ưu tiên các bình luận gốc có nhiều lượt thích lên đầu bảng X-Ray.
     roots.sort(
         key=lambda pair: int(getattr(pair[1], "likes", 0) or 0),
         reverse=True,
     )
     indexed_pairs: list[tuple[int, Any, bool]] = []
+    # Ghép từng bình luận gốc với các reply trực tiếp thuộc về `comment_id` của nó.
     for index, comment in roots:
         indexed_pairs.append((index, comment, False))
         comment_id = str(getattr(comment, "comment_id", "") or "").strip()
@@ -549,6 +786,7 @@ def _build_xray_items(
             for r_idx, r_comment in replies_by_parent.pop(comment_id, []):
                 indexed_pairs.append((r_idx, r_comment, True))
 
+    # Các reply còn sót lại (parent_id không có trong tập bình luận gốc) được gom vào nhóm mồ côi.
     for replies in replies_by_parent.values():
         orphan_replies.extend(replies)
     orphan_replies.sort(
@@ -559,16 +797,19 @@ def _build_xray_items(
         indexed_pairs.append((r_idx, r_comment, True))
 
     items: list[dict[str, Any]] = []
+    # Dựng payload JSON từng dòng kèm STT hiển thị 1-based sau khi đã gom chuỗi hội thoại.
     for stt, (orig_idx, a, is_reply_flag) in enumerate(indexed_pairs, start=1):
         votes_dl: list[dict[str, str]] = []
         votes_ml: list[dict[str, str]] = []
         votes_rule: list[dict[str, str]] = []
         seen_attrs: set[str] = set()
 
+        # Phân loại phiếu bầu của từng mô hình vào đúng 3 tầng kiến trúc, tránh lặp thuộc tính.
         for label_name, attr, tier in _MODEL_VOTE_SPECS:
             if attr in seen_attrs:
                 continue
             val = str(getattr(a, attr, "") or "").strip()
+            # Tương thích dữ liệu cũ khi nhãn DL chỉ được lưu ở `pred_dl_primary`.
             if not val and attr == "pred_phobert" and str(getattr(a, "language", "") or "") == "vi":
                 val = str(getattr(a, "pred_dl_primary", "") or "").strip()
             if not val and attr == "pred_roberta" and str(getattr(a, "language", "") or "") == "en":
@@ -584,10 +825,12 @@ def _build_xray_items(
             else:
                 votes_rule.append(entry)
 
+        # Tra bản ghi đối chiếu AI theo `orig_idx` để không lệch sau khi sắp xếp lại.
         g = audit_map.get(orig_idx)
         g_audited = bool(g and getattr(g, "gemma_audited", False))
         probs = getattr(a, "polarity_probs", None) or {}
         emo_lbl = str(getattr(a, "emotion_label", "Other") or "Other")
+        # Quy đổi xác suất sang thang 0–100% và làm tròn gọn để giảm dung lượng JSON nhúng.
         items.append(
             {
                 "stt": stt,
@@ -635,10 +878,24 @@ def _is_reference_best_model(
     pol_rows: Sequence[dict[str, Any]],
     ai_label: str,
 ) -> bool:
+    """Kiểm tra tên `best_model` trong nhận định AI có trỏ nhầm vào chính LLM tham chiếu không.
+
+    Tránh hiển thị badge "Mô hình tốt nhất: Gemma / AI đối chiếu" khi LLM chỉ đóng vai trò mốc so sánh.
+
+    Args:
+        best_model: Chuỗi tên mô hình tốt nhất do phần verdict trả về.
+        pol_rows: Danh sách dòng trong `model_comparison.polarity_models`.
+        ai_label: Tên hiển thị của AI đối chiếu (ví dụ `Gemma 4`).
+
+    Returns:
+        True nếu chuỗi trống hoặc khớp với các tên mốc tham chiếu.
+    """
+    # Chuỗi rỗng thì ẩn luôn badge.
     cleaned = str(best_model or "").strip()
     if not cleaned:
         return True
     low = cleaned.lower()
+    # Gom mọi tên định danh có thể đại diện cho LLM tham chiếu.
     ref_names = {"gemma4", "gemma4_emo"}
     if ai_label.strip():
         ref_names.add(ai_label.strip().lower())
@@ -647,6 +904,7 @@ def _is_reference_best_model(
             name = str(row.get("model", "")).strip().lower()
             if name:
                 ref_names.add(name)
+    # Kiểm tra khớp chính xác, cụm mô tả tham chiếu cố định hoặc chứa tên AI hiển thị.
     if low in ref_names:
         return True
     if "thẩm định ngữ cảnh" in low or "multimodal llm reference" in low:
@@ -657,12 +915,22 @@ def _is_reference_best_model(
 
 
 def _render_top_examples_html(top_examples: dict[str, Any]) -> str:
+    """Dựng 3 cột HTML chứa các bình luận tiêu biểu cho POS, NEU và NEG.
+
+    Args:
+        top_examples: Dictionary ánh xạ `POS`/`NEU`/`NEG` sang danh sách bình luận mẫu.
+
+    Returns:
+        Chuỗi HTML gồm 3 cột thẻ bình luận đã thoát ký tự an toàn.
+    """
+    # Cấu hình tiêu đề, lớp viền cột và lớp badge tương ứng với từng nhóm sắc thái.
     cols = (
         ("POS", "Tích cực tiêu biểu", "col-pos", "badge-green"),
         ("NEU", "Trung tính tiêu biểu", "col-neu", "badge-gray"),
         ("NEG", "Tiêu cực tiêu biểu", "col-neg", "badge-red"),
     )
     out: list[str] = []
+    # Lần lượt dựng từng cột và sắp xếp bình luận mẫu giảm dần theo lượt thích.
     for key, title, col_cls, badge_cls in cols:
         raw_items = list(top_examples.get(key) or [])
         sorted_items = sorted(
@@ -680,6 +948,7 @@ def _render_top_examples_html(top_examples: dict[str, Any]) -> str:
                 emo_color = _resolve_emotion_color(emo_txt)
                 lang = str(ex.get("language") or "vi").upper()
                 conf = float(ex.get("confidence", 0.0) or 0.0)
+                # Chuẩn hóa độ tin cậy về phần trăm nếu dữ liệu nguồn đang ở thang [0, 1].
                 conf_pct = round(conf * 100.0 if conf <= 1.0 else conf, 1)
                 comment_txt = str(ex.get("comment") or "")
                 card_parts.append(
@@ -718,14 +987,37 @@ def _render_benchmark_details_html(
     pol_feats_pos: Sequence[dict[str, Any]],
     pol_feats_neg: Sequence[dict[str, Any]],
 ) -> str:
+    """Dựng khối HTML benchmark offline (Accuracy, Macro-F1, Weighted-F1) cho tập test chuẩn.
+
+    Args:
+        benchmark: Dữ liệu benchmark Classical ML theo từng ngôn ngữ (`vi`/`en`).
+        dom_lang: Mã ngôn ngữ chiếm đa số trong video đang xem báo cáo.
+        full_models: True nếu chạy đầy đủ 10+1 mô hình, False nếu chạy chế độ tinh gọn.
+        pol_feats_pos: Danh sách đặc trưng POS (giữ tham số để tương thích chữ ký hàm).
+        pol_feats_neg: Danh sách đặc trưng NEG (giữ tham số để tương thích chữ ký hàm).
+
+    Returns:
+        Chuỗi HTML chứa cảnh báo phạm vi và hai bảng kết quả Polarity / Emotion.
+    """
+    # Tách riêng khối kết quả sắc thái và cảm xúc theo ngôn ngữ đa số.
     lang_block = benchmark.get(dom_lang) or {}
     pol_bench = lang_block.get("polarity_models") or {}
     emo_bench = lang_block.get("emotion_models") or {}
 
     def _bench_rows(bench_map: dict[str, Any], meta_map: dict[str, Any]) -> str:
+        """Dựng các dòng `<tr>` cho bảng điểm Accuracy, Macro-F1 và Weighted-F1.
+
+        Args:
+            bench_map: Từ điển `model_key -> {accuracy, macro_f1, weighted_f1}`.
+            meta_map: Bảng siêu dữ liệu chứa `display_name` của từng mô hình.
+
+        Returns:
+            Chuỗi các thẻ `<tr>...</tr>` đã thoát ký tự HTML.
+        """
         if not bench_map:
             return "<tr><td colspan='5' class='muted'>Chưa có dữ liệu benchmark offline.</td></tr>"
         rows: list[str] = []
+        # Quy đổi chỉ số [0, 1] sang % và tô nổi bật dòng Meta-Ensemble.
         for m_key, metrics in bench_map.items():
             meta = meta_map.get(m_key, {})
             name = str(meta.get("display_name") or m_key)
@@ -744,12 +1036,14 @@ def _render_benchmark_details_html(
             )
         return "".join(rows)
 
+    # Đọc kích thước tập Train/Test và ghi chú phạm vi mô hình để hiển thị rõ trên cảnh báo.
     pol_train = lang_block.get("polarity_train_size", "—")
     pol_test = lang_block.get("polarity_test_size", "—")
     emo_train = lang_block.get("emotion_train_size", "—")
     emo_test = lang_block.get("emotion_test_size", "—")
     scope_note = "Đang chạy đầy đủ 10+1 mô hình" if full_models else "Chế độ tinh gọn (5 đại diện + Ensemble)"
 
+    # Import cục bộ để lấy bảng tên hiển thị cho các mô hình cảm xúc.
     from src.models.classical_ml import EMOTION_MODEL_META
 
     return f"""
@@ -780,6 +1074,17 @@ def _render_benchmark_details_html(
     """
 
 
+# Khối CSS nội tuyến cho toàn bộ giao diện báo cáo offline (giữ nguyên chuỗi CSS gốc).
+# Các nhóm định kiểu chính:
+# - Biến màu `:root` (nền sáng, xanh/đỏ/xám/vàng), reset `box-sizing`, cuộn mượt và `.topbar` cố định khi cuộn.
+# - Bố cục lưới responsive (`auto-fit` / `minmax`): `.container`, `.kpi-grid`, `.grid-2`, `.grid-3`, `.model-cards`, `.rt-strip`.
+# - Thẻ nội dung & biểu đồ: `.card`, `.svg-chart`, `.legend-inline`, `.media-*`, `.verdict-*`, hệ thống `.badge-*` và `.pill-*`.
+# - Mục 2 & 3 (Ví dụ tiêu biểu & Comment X-Ray): `.ex-*`, thanh lọc/tìm kiếm `.xray-controls`/`.f-btn`,
+#   dòng trả lời `.xray-reply`, ngăn chi tiết `.xray-drawer`, chip phiếu bầu 3 tầng `.tier-votes`/`.vote-chip`,
+#   thước cực tính `.pol-meter` căn giữa ở mốc 0 và thanh phân trang `.pager`.
+# - Mục 4 (Kiến trúc & Pipeline): `.dist-bar`, bảng so sánh `.table-wrap`/`.row-system`/`.row-ensemble`,
+#   khối mở rộng `details.collapse-box`, heatmap `.heatmap-table`, thanh đặc trưng `.feat-row`,
+#   luồng giai đoạn `.pipeline-flow`/`.stage-card` và khung công thức `.formula-box`.
 _HTML_CSS = r"""
 :root {
   --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #64748b;
@@ -938,6 +1243,19 @@ details.collapse-box[open] > summary::after { content: "▴ Thu gọn"; }
 """
 
 
+# Khối JavaScript tương tác tự chứa cho bảng Comment X-Ray (giữ nguyên chuỗi JS gốc).
+# Luồng hoạt động chính:
+# - Đọc cấu hình `#xray-config` và mảng dữ liệu `#xray-data` đã thoát an toàn từ Python.
+# - Quản lý trạng thái DOM: `pageSize`, `extraVisible` (xem thêm +25), `currentFilter`, `currentSort`,
+#   `currentQuery` (debounce 180 ms), `currentPage` và `openStt` (dòng ngăn chi tiết đang mở).
+# - `esc()` chống XSS khi dựng HTML động; `polarityBarHtml()` vẽ thước cực tính [-1.0 .. +1.0].
+# - `getFilteredAndSorted()` lọc theo pill (POS/NEU/NEG, needs_audit, sarcasm, disagree, on_topic, ai_diff)
+#   và từ khóa trên văn bản gốc/username/văn bản sạch, sau đó sắp xếp theo STT/độ tin cậy/điểm cực tính.
+# - `renderTierVotes()` và `renderDrawer()` mở ngăn chi tiết hiển thị tiền xử lý, bám sát video,
+#   thanh phân bố xác suất cuối, nhận định AI đối chiếu và phiếu bầu theo 3 tầng kiến trúc.
+# - `render()` cập nhật bộ đếm, phân trang, huy hiệu cảnh báo và gắn lại toàn bộ `tbody`.
+# - `exportFilteredCsv()` xuất tập bình luận đang khớp bộ lọc ra file CSV UTF-8 có BOM để mở đúng tiếng Việt trên Excel.
+# - Đăng ký listener click/input/change trên bảng, ô tìm kiếm, dropdown sắp xếp, bộ lọc pill, nút xuất CSV và phân trang.
 _HTML_SCRIPT = r"""
 (function () {
   const cfg = JSON.parse(document.getElementById('xray-config').textContent || '{}');
@@ -1257,10 +1575,26 @@ def generate_html_report(
     audits: Sequence[Any],
     save_path: str | Path,
 ) -> Path:
-    """Tạo báo cáo HTML tương tác tự chứa (offline) theo định hướng Insights First, kiến trúc 3 tầng và Comment X-Ray."""
+    """Tạo báo cáo HTML tương tác tự chứa (offline) và ghi ra đĩa.
+
+    Báo cáo tổ chức theo 4 phần: Tổng quan khán giả (KPI & SVG), Bình luận tiêu biểu & từ khóa,
+    bảng Comment X-Ray tương tác, và Kiến trúc 3 tầng & Pipeline.
+
+    Args:
+        report: Dictionary tổng hợp toàn bộ kết quả pipeline.
+        preprocessed: Danh sách bình luận sau tiền xử lý (dùng tính dự phòng số lượng thô).
+        analyzed: Danh sách bình luận đã phân tích sắc thái/cảm xúc.
+        audits: Danh sách kết quả đối chiếu từ AI kiểm chứng (nếu có).
+        save_path: Đường dẫn file `report.html` đầu ra.
+
+    Returns:
+        Đối tượng `Path` trỏ tới file HTML đã được ghi.
+    """
+    # Tạo thư mục cha nếu chưa tồn tại trước khi ghi file báo cáo.
     out_file = Path(save_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
+    # Tách các khối dữ liệu chính từ report, dùng dict/list rỗng làm giá trị mặc định an toàn.
     run_name = str(report.get("run_name") or out_file.parent.name or "run")
     media = report.get("media_analysis") or {}
     noise = report.get("noise_filter_summary") or {}
@@ -1270,6 +1604,7 @@ def generate_html_report(
     verdict = report.get("ai_audit_verdict") or {}
     ai_audit_status = report.get("ai_audit_status") or {}
     ai_config = report.get("ai_config") or {}
+    # Ưu tiên tên hiển thị ở trạng thái audit thực tế, sau đó mới lấy từ cấu hình hoặc nhãn mặc định.
     ai_label = str(
         ai_audit_status.get("display_name")
         or ai_config.get("audit_display_name")
@@ -1277,6 +1612,7 @@ def generate_html_report(
     ).strip()
     keywords = report.get("keywords_tfidf") or {}
 
+    # Đọc các bảng thống kê sắc thái, cảm xúc, ngôn ngữ và nhãn chế độ chạy để hiển thị ở Mục 1.
     pol_counts = summary.get("polarity_counts") or {}
     pol_pcts = summary.get("polarity_percentages") or {}
     emo_counts = summary.get("emotion_counts") or {}
@@ -1295,21 +1631,25 @@ def generate_html_report(
         else "Tinh gọn 5 đại diện ML + Ensemble"
     )
 
+    # Tính các chỉ số tổng quan KPI về lượng bình luận hợp lệ và tỷ lệ lọc nhiễu.
     total_raw = int(noise.get("total_raw_comments", len(preprocessed)) or 0)
     total_valid = int(noise.get("valid_comments", len(analyzed)) or 0)
     filtered_noise = int(noise.get("filtered_noise_count", max(0, total_raw - total_valid)) or 0)
     noise_pct = round(filtered_noise * 100.0 / total_raw, 1) if total_raw > 0 else 0.0
 
+    # Chọn cảm xúc chiếm số lượng cao nhất làm KPI nổi trội; mặc định "Other" khi chưa có số liệu.
     top_emo_key = max(emo_counts, key=emo_counts.get) if emo_counts else "Other"
     top_emo_vi = EMOTION_VI_MAP.get(top_emo_key, top_emo_key)
     top_emo_pct = float(emo_pcts.get(top_emo_key, 0.0) or 0.0)
     top_emo_color = _resolve_emotion_color(top_emo_key)
     avg_conf_pct = round(float(summary.get("avg_confidence", 0.0) or 0.0) * 100.0, 1)
 
+    # Nếu report chưa lưu tổng thời gian thì cộng dồn thời lượng các giai đoạn pipeline.
     total_time = report.get("total_duration_sec")
     if total_time is None:
         total_time = round(sum(float(s.get("duration_sec") or 0.0) for s in stages), 3)
 
+    # Chuẩn bị KPI mức độ bám sát nội dung video (chỉ có số liệu khi lượt chạy bật phân tích media).
     on_topic = summary.get("on_topic_summary")
     if isinstance(on_topic, dict):
         on_cnt = int(on_topic.get("on_topic_count", 0) or 0)
@@ -1325,11 +1665,13 @@ def generate_html_report(
         on_topic_kpi_val = "Không có ngữ cảnh"
         on_topic_kpi_sub = "Lượt chạy không bật phân tích nội dung video"
 
+    # Tách riêng dòng tham chiếu AI khỏi danh sách mô hình của hệ thống trước khi tính đồng thuận.
     pol_rows_all = list(comp.get("polarity_models") or [])
     pol_rows = [r for r in pol_rows_all if not _is_reference_row(r)]
     ref_row = next((r for r in pol_rows_all if _is_reference_row(r)), None)
     sys_row = next((r for r in pol_rows if str(r.get("model_key", "")) == "system_main"), None)
 
+    # Chỉ hiển thị thẻ KPI đồng thuận AI khi đã có ít nhất một bình luận được thẩm định.
     has_ai_audit = bool(
         (verdict and int(verdict.get("audited_count", 0) or 0) > 0)
         or any(bool(getattr(g, "gemma_audited", False)) for g in (audits or []))
@@ -1350,7 +1692,7 @@ def generate_html_report(
         </div>
         """
 
-    # Runtime profile compact badge
+    # Dựng huy hiệu cấu hình phần cứng thực thi (CPU/CUDA/MPS, thiết bị DL, chế độ FP16).
     rt = summary.get("runtime_profile") or {}
     rt_badge_html = ""
     if isinstance(rt, dict) and rt:
@@ -1365,7 +1707,7 @@ def generate_html_report(
             f'• fp16: <strong>{_esc(fp16_str)}</strong></span>'
         )
 
-    # Section 1 SVG Charts
+    # Mục 1: Dựng 4 biểu đồ SVG (sắc thái, 7 cảm xúc, bám sát video, phân bố độ tin cậy).
     pol_svg_items = [
         {
             "label": "Tích cực (POS)",
@@ -1391,6 +1733,7 @@ def generate_html_report(
     ]
     pol_svg_html = _svg_horizontal_bars(pol_svg_items, label_width=138, value_width=105)
 
+    # Sắp xếp 7 nhãn cảm xúc giảm dần theo tần suất xuất hiện trên video.
     emo_sorted = sorted(
         ((e_key, int(emo_counts.get(e_key, 0) or 0)) for e_key in EMOTION_LABELS),
         key=lambda kv: kv[1],
@@ -1408,6 +1751,7 @@ def generate_html_report(
     ]
     emo_svg_html = _svg_horizontal_bars(emo_svg_items, bar_height=18, row_gap=9, label_width=155, value_width=105)
 
+    # Biểu đồ tỷ lệ bám sát video và các pill phân loại mức độ liên hệ (alignment).
     if isinstance(on_topic, dict):
         off_pct = round(max(0.0, 100.0 - on_pct), 2)
         topic_svg_items = [
@@ -1436,6 +1780,7 @@ def generate_html_report(
         topic_svg_html = "<p class='muted'>Chưa có dữ liệu ngữ cảnh video để đánh giá mức độ bám sát.</p>"
         topic_extra_html = ""
 
+    # Fallback tự tính bucket độ tin cậy từ `analyzed` nếu báo cáo nguồn không có trường `confidence_distribution`.
     conf_dist = summary.get("confidence_distribution")
     if not conf_dist and analyzed:
         conf_dist = _fallback_confidence_distribution(analyzed)
@@ -1448,7 +1793,7 @@ def generate_html_report(
         else ""
     )
 
-    # Media Context Card
+    # Thẻ ngữ cảnh video / media (tóm tắt, chủ đề, quan điểm, thực thể và lưu ý diễn giải).
     entities = ", ".join(str(x) for x in (media.get("doi_tuong_chinh") or [])) or "—"
     if media:
         note_txt = str(media.get("luu_y_danh_gia_comment") or "").strip()
@@ -1473,9 +1818,10 @@ def generate_html_report(
     else:
         media_block_html = "<p class='muted'>Lượt chạy này không có dữ liệu ngữ cảnh video/ảnh (media_analysis=None).</p>"
 
-    # Complete AI Verdict Card
+    # Thẻ nhận định & kiểm chứng từ AI đối chiếu (điểm mạnh, hạn chế, tỷ lệ mỉa mai).
     if verdict and int(verdict.get("audited_count", 0) or 0) > 0:
         best_model_raw = str(verdict.get("best_model") or "").strip()
+        # Ẩn badge mô hình tốt nhất nếu nó trỏ lại vào chính LLM tham chiếu.
         show_best = not _is_reference_best_model(best_model_raw, pol_rows_all, ai_label)
         best_badge = (
             f'<span class="pill pill-pos">Mô hình tốt nhất: <strong>{_esc(best_model_raw)}</strong></span>'
@@ -1521,10 +1867,11 @@ def generate_html_report(
         status_msg = str(ai_audit_status.get("message") or "Chưa bật bước đối chiếu AI độc lập (GĐ 4).")
         verdict_card_html = f"<p class='muted'>{_esc(status_msg)}</p>"
 
-    # Section 2: Top Examples & Keywords
+    # Mục 2: Dựng 3 cột bình luận tiêu biểu và danh sách pill từ khóa TF-IDF theo nhóm.
     top_examples = summary.get("top_examples") or {}
     top_examples_html = _render_top_examples_html(top_examples)
 
+    # Giới hạn tối đa 10 từ khóa POS/NEG và 12 từ khóa chung để tránh tràn bố cục.
     kw_pos = "".join(
         f'<span class="pill pill-pos">{_esc(k["keyword"])} <small>({float(k.get("tfidf_score", 0)):.2f})</small></span>'
         for k in (keywords.get("positive") or [])[:10]
@@ -1538,7 +1885,7 @@ def generate_html_report(
         for k in (keywords.get("overall") or [])[:12]
     )
 
-    # Section 4: Branch Summary Cards + Unified Table + Collapsible Internals
+    # Mục 4: Dựng các thẻ tóm tắt nhánh kiến trúc, badge tham chiếu AI và bảng so sánh mô hình.
     branch_cards = _build_branch_summary_cards(report, analyzed)
     branch_cards_html: list[str] = []
     for bc in branch_cards:
@@ -1576,6 +1923,7 @@ def generate_html_report(
             """
         )
 
+    # Chỉ bật 3 cột Khớp AI / Macro-F1 / Kappa khi ít nhất một mô hình có số liệu đối chiếu.
     has_ai_col = any(_row_ai_agreement(r) is not None for r in pol_rows)
     ref_badge_html = ""
     if ref_row is not None:
@@ -1589,6 +1937,7 @@ def generate_html_report(
         )
 
     comp_rows_html: list[str] = []
+    # Lặp từng mô hình của hệ thống và gắn màu nền riêng cho dòng `system` và `ensemble`.
     for r in pol_rows:
         tier = str(r.get("tier", "base"))
         row_cls = "row-system" if tier == "system" else ("row-ensemble" if tier == "ensemble" else "")
@@ -1616,7 +1965,7 @@ def generate_html_report(
             """
         )
 
-    # Sub-model cards & top features (collapsible)
+    # Khối thu gọn 1: Thẻ chi tiết các mô hình Classical ML con và thanh trọng số đặc trưng.
     sub_cards = _build_submodel_cards_data(report)
     sub_cards_html: list[str] = []
     for sc in sub_cards:
@@ -1659,6 +2008,7 @@ def generate_html_report(
             """
         )
 
+    # Chọn ngôn ngữ chủ đạo để rút đúng top 7 đặc trưng kéo về POS/NEG từ benchmark offline.
     benchmark = summary.get("classical_ml_benchmark") or {}
     dom_lang = "vi" if int(lang_counts.get("vi", 0) or 0) >= int(lang_counts.get("en", 0) or 0) else "en"
     if dom_lang not in benchmark and benchmark:
@@ -1666,12 +2016,23 @@ def generate_html_report(
     top_pol_feats = ((benchmark.get(dom_lang) or {}).get("top_features") or {}).get("polarity") or {}
     pos_feats = list(top_pol_feats.get("POS") or [])[:7]
     neg_feats = list(top_pol_feats.get("NEG") or [])[:7]
+    # Dùng trọng số lớn nhất chung giữa cả hai cực để so sánh độ dài thanh trực quan.
     max_fw = max([float(x.get("weight", 0.0)) for x in pos_feats + neg_feats] or [1.0]) or 1.0
 
     def _feat_bars(items: Sequence[dict[str, Any]], bar_cls: str) -> str:
+        """Dựng danh sách thanh ngang hiển thị trọng số các đặc trưng từ ngữ/ký tự.
+
+        Args:
+            items: Danh sách mục `{"feature": str, "weight": float}`.
+            bar_cls: Lớp CSS màu thanh (`fill-pos` hoặc `fill-neg`).
+
+        Returns:
+            Chuỗi HTML các dòng `.feat-row` hoặc đoạn văn báo trống.
+        """
         if not items:
             return "<p class='muted'>Không có dữ liệu.</p>"
         rows: list[str] = []
+        # Chuẩn hóa chiều rộng thanh theo `max_fw` của nhóm POS/NEG và chặn trần 100%.
         for it in items:
             w = float(it.get("weight", 0.0))
             pct = min(100.0, w * 100.0 / max_fw)
@@ -1684,7 +2045,7 @@ def generate_html_report(
             )
         return "".join(rows)
 
-    # Agreement Matrix HTML
+    # Khối thu gọn 2: Ma trận đồng thuận (heatmap % trùng nhãn giữa các cặp mô hình).
     agr = _compute_agreement_matrix(analyzed, pol_rows)
     agr_html = "<p class='muted'>Chưa đủ số mô hình để tính ma trận đồng thuận.</p>"
     if agr["labels"]:
@@ -1696,6 +2057,7 @@ def generate_html_report(
                 if val is None:
                     tds.append("<td class='hm-na'>—</td>")
                 else:
+                    # Ánh xạ % đồng thuận sang độ đậm nền xanh (alpha trong [0.08, 0.75]); nền đậm thì đổi chữ sang trắng.
                     alpha = max(0.08, min(0.75, (float(val) - 35.0) / 85.0))
                     tds.append(
                         f"<td style='background:rgba(37,99,235,{alpha:.2f});"
@@ -1712,7 +2074,7 @@ def generate_html_report(
         </div>
         """
 
-    # Pipeline stages & noise pills & formula
+    # Khối thu gọn 4: Luồng các giai đoạn pipeline, lý do lọc nhiễu và công thức tổ hợp GĐ 3.
     status_badge_map = {
         "completed": ("ĐÃ CHẠY", "badge-green"),
         "cached": ("DÙNG CACHE", "badge-blue"),
@@ -1720,6 +2082,7 @@ def generate_html_report(
         "failed": ("LỖI", "badge-red"),
     }
     stage_cards_html: list[str] = []
+    # Tạo thẻ từng giai đoạn nối nhau bằng mũi tên `→` (trừ giai đoạn cuối).
     for idx, st in enumerate(stages):
         st_status = str(st.get("status", "completed")).lower()
         st_text, st_cls = status_badge_map.get(st_status, (st_status.upper(), "badge-gray"))
@@ -1744,6 +2107,7 @@ def generate_html_report(
             """
         )
 
+    # Quy đổi mã lý do lọc nhiễu kỹ thuật sang nhãn tiếng Việt ngắn gọn.
     reason_vi = {
         "FILTERED_EMPTY": "Rỗng",
         "FILTERED_UNSUPPORTED_LANG": "Ngoại ngữ",
@@ -1762,16 +2126,19 @@ def generate_html_report(
         for k, v in formula_map.items()
     )
 
+    # Khối thu gọn 3: Bảng điểm benchmark offline của Classical ML trên tập test chuẩn.
     benchmark_details_html = _render_benchmark_details_html(
         benchmark, dom_lang, bool(summary.get("full_models")), pos_feats, neg_feats
     )
 
+    # Đóng gói payload JSON cho bảng Comment X-Ray và cấu hình JS đã thoát an toàn.
     xray_items = _build_xray_items(analyzed, audits)
     xray_json = _safe_json_for_script(xray_items)
     xray_config_json = _safe_json_for_script(
         {"aiLabel": ai_label, "hasAiAudit": has_ai_audit, "runName": run_name}
     )
 
+    # Chỉ chèn nút lọc "AI khác Hệ thống" khi lượt chạy có dữ liệu đối chiếu AI.
     ai_diff_pill = (
         '<button class="f-btn" data-filter="ai_diff" '
         'title="Các bình luận mà AI đối chiếu chọn nhãn POS/NEU/NEG khác với Hệ thống chính">'
@@ -1780,6 +2147,7 @@ def generate_html_report(
         else ""
     )
 
+    # Tạo tiêu đề 3 cột đánh giá chéo với AI (để trống nếu không có đối chiếu).
     ai_th_cols = (
         '<th>Khớp AI</th>'
         '<th class="th-tip" title="Macro-F1 (0–1): Trung bình F1 không trọng số giữa 3 lớp POS/NEU/NEG, đánh giá công bằng ngay cả khi dữ liệu mất cân bằng.">Macro-F1</th>'
@@ -1788,6 +2156,17 @@ def generate_html_report(
         else ""
     )
 
+    # Khung HTML tổng thể tự chứa (giữ nguyên chuỗi template `html_doc` gốc).
+    # Cấu trúc trang và các khối nội dung được tiêm vào:
+    # - `<head>`: metadata UTF-8/viewport, tiêu đề theo `run_name`, CSS nội tuyến `_HTML_CSS`.
+    # - `<header class="topbar">`: thanh điều hướng dính trỏ tới 4 neo mục (#overview, #highlights, #xray, #models).
+    # - Mục 1 `#overview`: lưới KPI (kèm `ai_kpi_html`), dải runtime `rt_badge_html`, 4 biểu đồ SVG,
+    #   thẻ ngữ cảnh video `media_block_html` và thẻ nhận định AI `verdict_card_html`.
+    # - Mục 2 `#highlights`: 3 cột bình luận tiêu biểu `top_examples_html` và từ khóa TF-IDF (`kw_pos`, `kw_neg`, `kw_overall`).
+    # - Mục 3 `#xray`: thanh tìm kiếm/sắp xếp/xuất CSV, bộ pill lọc (kèm `ai_diff_pill`), bảng rỗng `#xrayBody` và phân trang.
+    # - Mục 4 `#models`: thẻ tầng `branch_cards_html`, bảng so sánh `comp_rows_html` (kèm `ref_badge_html`, `ai_th_cols`),
+    #   cùng 4 khối mở rộng `<details>` (ML con + đặc trưng, heatmap đồng thuận, benchmark offline, pipeline + lọc nhiễu + công thức).
+    # - Cuối `<body>`: 2 thẻ JSON (`#xray-config`, `#xray-data`) và script tương tác `_HTML_SCRIPT`.
     html_doc = f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -2039,5 +2418,6 @@ def generate_html_report(
 </body>
 </html>
 """
+    # Ghi file báo cáo theo UTF-8 để giữ nguyên tiếng Việt và ký tự emoji.
     out_file.write_text(html_doc, encoding="utf-8")
     return out_file
