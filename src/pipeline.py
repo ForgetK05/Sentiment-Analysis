@@ -54,12 +54,14 @@ from src.visualization import (
 )
 
 
+# Tên file lưu ngữ cảnh được phân tích từ video/ảnh.
 MEDIA_CONTEXT_FILENAME = "media_context.json"
 
+# Ánh xạ mã ngôn ngữ sang nhãn tiếng Việt để hiển thị trong báo cáo.
 _LANG_VI_MAP: dict[str, str] = {
-    "vi": "Tiếng Việt",
-    "en": "Tiếng Anh",
-    "other": "Ngôn ngữ khác",
+    "vi": "Tiếng Việt",  # Bình luận được nhận diện là tiếng Việt.
+    "en": "Tiếng Anh",  # Bình luận được nhận diện là tiếng Anh.
+    "other": "Ngôn ngữ khác",  # Ngôn ngữ ngoài tiếng Việt và tiếng Anh.
 }
 
 FILTER_REASON_VI_MAP: dict[str, str] = {
@@ -1307,6 +1309,7 @@ class SentimentPipeline:
                 else "Kiến trúc 3 tầng (Deep Learning + Classical ML Ensemble + Từ điển & Luật)"
             )
             print(f"[Giai đoạn 3] Đang chạy {mode_label} & Context Alignment...")
+            # Giai đoạn 3: Phân tích cảm xúc song ngữ (tiếng Việt + tiếng Anh)
             t_stage3 = time.perf_counter()
             analyzed, timings = self.comment_analyzer.analyze_comments(
                 preprocessed=preprocessed,
