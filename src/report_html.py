@@ -16,7 +16,64 @@ from pathlib import Path
 from typing import Any, Sequence
 
 # Hằng số nhãn cảm xúc và siêu dữ liệu mô hình từ tầng Classical ML.
-from src.models.classical_ml import EMOTION_LABELS, EMOTION_VI_MAP, POLARITY_MODEL_META
+from src.models.classical_ml import (
+    EMOTION_LABELS,
+    EMOTION_MODEL_META,
+    EMOTION_VI_MAP,
+    POLARITY_MODEL_META,
+)
+
+# Hằng số nhãn chuẩn và nhãn ngắn gọn cho bảng Classification Report & Confusion Matrix.
+_POLARITY_LABELS: tuple[str, ...] = ("POS", "NEU", "NEG")
+_POLARITY_DISPLAY_MAP: dict[str, str] = {
+    "POS": "Tích cực (POS)",
+    "NEU": "Trung tính (NEU)",
+    "NEG": "Tiêu cực (NEG)",
+}
+_POLARITY_SHORT_MAP: dict[str, str] = {
+    "POS": "POS",
+    "NEU": "NEU",
+    "NEG": "NEG",
+}
+_EMOTION_SHORT_MAP: dict[str, str] = {
+    "Anger": "Tức giận",
+    "Sadness": "Buồn bã",
+    "Fear": "Sợ hãi",
+    "Enjoyment": "Vui vẻ",
+    "Disgust": "Chán ghét",
+    "Surprise": "Ngạc nhiên",
+    "Other": "Khác",
+}
+# Bảng ánh xạ từ model_key sang (nhãn ngắn, thuộc tính dự đoán trên AnalyzedComment).
+_POLARITY_ATTR_BY_KEY: dict[str, tuple[str, str]] = {
+    "system_main": ("Hệ thống", "polarity_label"),
+    "phobert": ("PhoBERT", "pred_phobert"),
+    "visobert": ("ViSoBERT", "pred_visobert"),
+    "roberta": ("RoBERTa", "pred_roberta"),
+    "ml_ensemble": ("ML-Ens", "pred_ml_ensemble"),
+    "lexicon": ("Lexicon", "pred_lexicon"),
+    "tfidf_lr": ("LR", "pred_lr"),
+    "tfidf_ridge": ("Ridge", "pred_ridge"),
+    "tfidf_sgd": ("SGD", "pred_sgd"),
+    "tfidf_svm": ("LinearSVM", "pred_svm"),
+    "tfidf_nbsvm": ("NBSVM", "pred_nbsvm"),
+    "tfidf_cnb": ("CNB", "pred_cnb"),
+    "tfidf_nb": ("NB", "pred_nb"),
+    "tfidf_rbf_svm": ("RBF-SVM", "pred_rbf_svm"),
+    "tfidf_rf": ("RF", "pred_rf"),
+    "tfidf_tree": ("HistGB", "pred_tree"),
+}
+_EMOTION_ATTR_BY_KEY: dict[str, str] = {
+    "dl_emotion": "emotion_label",
+    "emo_system_main": "emotion_label",
+    "emo_ensemble": "emotion_ml_label",
+    "emo_lr": "pred_emo_lr",
+    "emo_ridge": "pred_emo_ridge",
+    "emo_svm": "pred_emo_svm",
+    "emo_nbsvm": "pred_emo_nbsvm",
+    "emo_cnb": "pred_emo_cnb",
+    "emo_sgd": "pred_emo_sgd",
+}
 
 # Bảng màu ngữ nghĩa cho 7 nhãn cảm xúc dùng chung giữa biểu đồ SVG, thẻ mẫu và Comment X-Ray.
 EMOTION_COLOR_MAP: dict[str, str] = {
@@ -980,84 +1037,516 @@ def _render_top_examples_html(top_examples: dict[str, Any]) -> str:
     return "".join(out)
 
 
+def _compute_metrics_from_confusion_matrix(
+    labels: Sequence[str],
+    matrix: Sequence[Sequence[int]],
+    display_map: dict[str, str] | None = None,
+    short_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Tính Precision, Recall, F1-score, Support, Accuracy, Macro/Weighted Avg và Cohen's Kappa từ ma trận nhầm lẫn."""
+    lbl_list = [str(l) for l in labels]
+    k = len(lbl_list)
+    disp_map = display_map or {}
+    sh_map = short_map or {}
+    mat = [
+        [int(matrix[i][j]) if i < len(matrix) and j < len(matrix[i]) else 0 for j in range(k)]
+        for i in range(k)
+    ]
+
+    row_sums = [sum(mat[i]) for i in range(k)]
+    col_sums = [sum(mat[r][i] for r in range(k)) for i in range(k)]
+    total_support = sum(row_sums)
+    diag_correct = sum(mat[i][i] for i in range(k))
+    accuracy = (diag_correct / total_support) if total_support > 0 else 0.0
+
+    per_class: list[dict[str, Any]] = []
+    precs: list[float] = []
+    recs: list[float] = []
+    f1s: list[float] = []
+    for i, lbl in enumerate(lbl_list):
+        tp = mat[i][i]
+        sup = row_sums[i]
+        pred_cnt = col_sums[i]
+        prec = (tp / pred_cnt) if pred_cnt > 0 else 0.0
+        rec = (tp / sup) if sup > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+        precs.append(prec)
+        recs.append(rec)
+        f1s.append(f1)
+        per_class.append(
+            {
+                "label": lbl,
+                "display": disp_map.get(lbl, lbl),
+                "short": sh_map.get(lbl, lbl),
+                "precision": round(prec, 4),
+                "recall": round(rec, 4),
+                "f1": round(f1, 4),
+                "support": int(sup),
+                "pred_count": int(pred_cnt),
+            }
+        )
+
+    macro_p = (sum(precs) / k) if k > 0 else 0.0
+    macro_r = (sum(recs) / k) if k > 0 else 0.0
+    macro_f1 = (sum(f1s) / k) if k > 0 else 0.0
+    if total_support > 0:
+        w_p = sum(p * s for p, s in zip(precs, row_sums)) / total_support
+        w_r = sum(r * s for r, s in zip(recs, row_sums)) / total_support
+        w_f1 = sum(f * s for f, s in zip(f1s, row_sums)) / total_support
+        p_o = diag_correct / total_support
+        p_e = sum(r * c for r, c in zip(row_sums, col_sums)) / float(total_support * total_support)
+        kappa = 0.0 if abs(1.0 - p_e) < 1e-12 else (p_o - p_e) / (1.0 - p_e)
+    else:
+        w_p = 0.0
+        w_r = 0.0
+        w_f1 = 0.0
+        kappa = 0.0
+
+    # Tìm cặp nhầm lẫn lớn nhất ngoài đường chéo chính.
+    top_conf: dict[str, Any] | None = None
+    max_off = 0
+    for i in range(k):
+        for j in range(k):
+            if i == j:
+                continue
+            val = mat[i][j]
+            if val > max_off:
+                max_off = val
+                row_pct = round(val * 100.0 / row_sums[i], 1) if row_sums[i] > 0 else 0.0
+                top_conf = {
+                    "actual": lbl_list[i],
+                    "actual_short": sh_map.get(lbl_list[i], lbl_list[i]),
+                    "predicted": lbl_list[j],
+                    "predicted_short": sh_map.get(lbl_list[j], lbl_list[j]),
+                    "count": int(val),
+                    "row_pct": row_pct,
+                }
+
+    return {
+        "labels": lbl_list,
+        "display_labels": [disp_map.get(l, l) for l in lbl_list],
+        "short_labels": [sh_map.get(l, l) for l in lbl_list],
+        "matrix": mat,
+        "per_class": per_class,
+        "support": int(total_support),
+        "diagonal_correct": int(diag_correct),
+        "accuracy": round(accuracy, 4),
+        "macro_precision": round(macro_p, 4),
+        "macro_recall": round(macro_r, 4),
+        "macro_f1": round(macro_f1, 4),
+        "weighted_precision": round(w_p, 4),
+        "weighted_recall": round(w_r, 4),
+        "weighted_f1": round(w_f1, 4),
+        "cohen_kappa": round(kappa, 4),
+        "top_confusion": top_conf,
+    }
+
+
+def _compute_classification_eval(
+    y_true: Sequence[str],
+    y_pred: Sequence[str],
+    labels: Sequence[str],
+    display_map: dict[str, str] | None = None,
+    short_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Lọc cặp nhãn hợp lệ theo `labels`, dựng ma trận nhầm lẫn và tính bộ chỉ số đánh giá chuẩn."""
+    lbl_list = [str(l) for l in labels]
+    idx_map = {lbl: idx for idx, lbl in enumerate(lbl_list)}
+    k = len(lbl_list)
+    mat = [[0 for _ in range(k)] for _ in range(k)]
+    for yt, yp in zip(y_true, y_pred):
+        i = idx_map.get(str(yt))
+        j = idx_map.get(str(yp))
+        if i is not None and j is not None:
+            mat[i][j] += 1
+    return _compute_metrics_from_confusion_matrix(
+        lbl_list,
+        mat,
+        display_map=display_map,
+        short_map=short_map,
+    )
+
+
+def _normalize_eval_emotion(raw_val: Any) -> str:
+    """Chuẩn hóa nhãn cảm xúc (EN hoặc VI) về khóa chuẩn trong `EMOTION_LABELS`."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return ""
+    if s in EMOTION_LABELS:
+        return s
+    mapped = _EMOTION_VI_TO_KEY.get(s)
+    if mapped and mapped in EMOTION_LABELS:
+        return mapped
+    low = s.lower()
+    for lbl in EMOTION_LABELS:
+        if lbl.lower() == low:
+            return lbl
+    for vi_lbl, key in _EMOTION_VI_TO_KEY.items():
+        if vi_lbl.lower() == low:
+            return key
+    return ""
+
+
+def _read_offline_benchmark_json(
+    lang: str,
+    summary_block: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Đọc tệp `benchmark_metrics.json` đầy đủ (chứa `per_class` và `confusion_matrix`) cho ngôn ngữ `lang`."""
+    block = summary_block if isinstance(summary_block, dict) else {}
+    pol_raw = block.get("polarity_models") or {}
+    if any(isinstance(v, dict) and v.get("confusion_matrix") for v in pol_raw.values()):
+        return block
+
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates: list[Path] = []
+    bench_file = block.get("benchmark_file")
+    if bench_file:
+        bf_path = Path(str(bench_file))
+        candidates.append(bf_path)
+        if not bf_path.is_absolute():
+            candidates.append(repo_root / bf_path)
+    candidates.append(Path("models/classical_ml") / lang / "benchmark_metrics.json")
+    candidates.append(repo_root / "models" / "classical_ml" / lang / "benchmark_metrics.json")
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("polarity_models"):
+                    return data
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+    return None
+
+
+def _convert_benchmark_task(
+    models_map: dict[str, Any],
+    meta_map: dict[str, Any],
+    target_labels: Sequence[str],
+    display_map: dict[str, str],
+    short_map: dict[str, str],
+    preferred_first: str,
+    train_size: Any,
+    test_size: Any,
+) -> list[dict[str, Any]]:
+    """Chuẩn hóa danh sách mô hình từ `benchmark_metrics.json` sang định dạng chung của thẻ đánh giá."""
+    keys = [k for k, v in (models_map or {}).items() if isinstance(v, dict)]
+    ordered_keys = ([preferred_first] if preferred_first in keys else []) + [
+        k for k in keys if k != preferred_first
+    ]
+    out: list[dict[str, Any]] = []
+    for m_key in ordered_keys:
+        m = models_map[m_key]
+        cm_raw = m.get("confusion_matrix") or {}
+        cm_labels = [str(x) for x in (cm_raw.get("labels") or target_labels)]
+        cm_matrix = cm_raw.get("matrix")
+        if not cm_matrix:
+            continue
+        ev = _compute_metrics_from_confusion_matrix(
+            cm_labels,
+            cm_matrix,
+            display_map=display_map,
+            short_map=short_map,
+        )
+        # Giữ nguyên accuracy / macro_f1 / weighted_f1 gốc trong JSON nếu có để đồng bộ 100% bảng benchmark.
+        if m.get("accuracy") is not None:
+            ev["accuracy"] = round(float(m["accuracy"]), 4)
+        if m.get("macro_f1") is not None:
+            ev["macro_f1"] = round(float(m["macro_f1"]), 4)
+        if m.get("weighted_f1") is not None:
+            ev["weighted_f1"] = round(float(m["weighted_f1"]), 4)
+        meta = meta_map.get(m_key) or {}
+        display_name = str(meta.get("display_name") or m_key)
+        is_ens = m_key == preferred_first
+        tier_lbl = "Classical ML (Tổ hợp)" if is_ens else str(meta.get("family_vi") or "Classical ML (Cơ sở)")
+        out.append(
+            {
+                "model_key": m_key,
+                "name": display_name,
+                "tier_label": tier_lbl,
+                "is_primary": is_ens,
+                "train_size": train_size,
+                "test_size": test_size,
+                **ev,
+            }
+        )
+    return out
+
+
+def _load_full_offline_benchmark(benchmark_summary: dict[str, Any]) -> dict[str, Any]:
+    """Nạp đầy đủ dữ liệu P/R/F1 & Confusion Matrix cho cả VI và EN từ `benchmark_metrics.json`."""
+    langs: list[str] = []
+    for k in list((benchmark_summary or {}).keys()) + ["vi", "en"]:
+        lk = str(k).lower().strip()
+        if lk and lk not in langs:
+            langs.append(lk)
+
+    result: dict[str, Any] = {}
+    for lang in langs:
+        raw = _read_offline_benchmark_json(lang, (benchmark_summary or {}).get(lang))
+        if not raw:
+            continue
+        pol_entries = _convert_benchmark_task(
+            raw.get("polarity_models") or {},
+            POLARITY_MODEL_META,
+            _POLARITY_LABELS,
+            _POLARITY_DISPLAY_MAP,
+            _POLARITY_SHORT_MAP,
+            preferred_first="ml_ensemble",
+            train_size=raw.get("polarity_train_size"),
+            test_size=raw.get("polarity_test_size"),
+        )
+        emo_entries = _convert_benchmark_task(
+            raw.get("emotion_models") or {},
+            EMOTION_MODEL_META,
+            EMOTION_LABELS,
+            EMOTION_VI_MAP,
+            _EMOTION_SHORT_MAP,
+            preferred_first="emo_ensemble",
+            train_size=raw.get("emotion_train_size"),
+            test_size=raw.get("emotion_test_size"),
+        )
+        if pol_entries or emo_entries:
+            result[lang] = {
+                "lang": lang,
+                "label": "Tiếng Việt (VI)" if lang == "vi" else ("Tiếng Anh (EN)" if lang == "en" else lang.upper()),
+                "polarity_train_size": raw.get("polarity_train_size"),
+                "polarity_test_size": raw.get("polarity_test_size"),
+                "emotion_train_size": raw.get("emotion_train_size"),
+                "emotion_test_size": raw.get("emotion_test_size"),
+                "polarity": pol_entries,
+                "emotion": emo_entries,
+            }
+    return result
+
+
+def _build_online_evaluation_payload(
+    analyzed: Sequence[Any],
+    audits: Sequence[Any],
+    pol_rows: Sequence[dict[str, Any]],
+    emo_rows: Sequence[dict[str, Any]],
+    ai_label: str,
+) -> dict[str, Any]:
+    """Tính trực tiếp Classification Report & Confusion Matrix trên tập bình luận đã đối chiếu AI (GĐ 4)."""
+    audit_map = {int(getattr(g, "comment_index", -1)): g for g in (audits or [])}
+    audited_indices: list[int] = []
+    for idx in range(len(analyzed)):
+        g = audit_map.get(idx)
+        if g is not None and bool(getattr(g, "gemma_audited", False)):
+            audited_indices.append(idx)
+
+    if not audited_indices:
+        return {
+            "available": False,
+            "audited_count": 0,
+            "ai_label": ai_label,
+            "polarity": [],
+            "emotion": [],
+        }
+
+    # --- Nhánh Sắc thái (3x3: POS / NEU / NEG) ---
+    pol_priority = [
+        "system_main",
+        "phobert",
+        "visobert",
+        "roberta",
+        "ml_ensemble",
+        "lexicon",
+    ]
+    row_by_key = {str(r.get("model_key", "")): r for r in pol_rows if not _is_reference_row(r)}
+    ordered_pol_keys = [k for k in pol_priority if k in row_by_key] + [
+        k for k in row_by_key if k not in pol_priority
+    ]
+    if "system_main" not in ordered_pol_keys and analyzed:
+        ordered_pol_keys.insert(0, "system_main")
+
+    pol_entries: list[dict[str, Any]] = []
+    for m_key in ordered_pol_keys:
+        spec = _POLARITY_ATTR_BY_KEY.get(m_key)
+        if not spec:
+            continue
+        _short_lbl, attr = spec
+        y_true: list[str] = []
+        y_pred: list[str] = []
+        for idx in audited_indices:
+            g = audit_map[idx]
+            yt = str(getattr(g, "gemma_polarity", "") or "").strip().upper()
+            if yt not in _POLARITY_LABELS:
+                continue
+            a = analyzed[idx]
+            yp = str(getattr(a, attr, "") or "").strip().upper()
+            if not yp and m_key == "phobert" and str(getattr(a, "language", "") or "") == "vi":
+                yp = str(getattr(a, "pred_dl_primary", "") or "").strip().upper()
+            if not yp and m_key == "roberta" and str(getattr(a, "language", "") or "") == "en":
+                yp = str(getattr(a, "pred_dl_primary", "") or "").strip().upper()
+            if yp not in _POLARITY_LABELS:
+                continue
+            y_true.append(yt)
+            y_pred.append(yp)
+
+        if not y_true:
+            continue
+        row = row_by_key.get(m_key) or {}
+        display_name = str(row.get("model") or ("Hệ thống chính" if m_key == "system_main" else m_key))
+        tier_lbl = _tier_display_label(row) if row else ("Hệ thống chính" if m_key == "system_main" else "Mô hình")
+        ev = _compute_classification_eval(
+            y_true,
+            y_pred,
+            _POLARITY_LABELS,
+            display_map=_POLARITY_DISPLAY_MAP,
+            short_map=_POLARITY_SHORT_MAP,
+        )
+        pol_entries.append(
+            {
+                "model_key": m_key,
+                "name": display_name,
+                "tier_label": tier_lbl,
+                "is_primary": m_key == "system_main",
+                **ev,
+            }
+        )
+
+    # --- Nhánh Cảm xúc (7x7: EMOTION_LABELS) ---
+    emo_row_by_key = {str(r.get("model_key", "")): r for r in emo_rows if not _is_reference_row(r)}
+    emo_candidates: list[tuple[str, str, str]] = []
+    seen_emo_attrs: set[str] = set()
+
+    # Đưa hệ thống cảm xúc chính lên đầu.
+    for sys_k in ("dl_emotion", "emo_system_main"):
+        if sys_k in emo_row_by_key:
+            r = emo_row_by_key[sys_k]
+            emo_candidates.append((sys_k, str(r.get("model") or "Hệ thống cảm xúc chính"), _EMOTION_ATTR_BY_KEY[sys_k]))
+            seen_emo_attrs.add(_EMOTION_ATTR_BY_KEY[sys_k])
+    if "emotion_label" not in seen_emo_attrs:
+        emo_candidates.append(("emo_system_main", "Hệ thống cảm xúc chính", "emotion_label"))
+        seen_emo_attrs.add("emotion_label")
+
+    for e_key in ("emo_ensemble", "emo_lr", "emo_ridge", "emo_svm", "emo_nbsvm", "emo_cnb", "emo_sgd"):
+        attr = _EMOTION_ATTR_BY_KEY[e_key]
+        if attr in seen_emo_attrs:
+            continue
+        r = emo_row_by_key.get(e_key) or {}
+        meta = EMOTION_MODEL_META.get(e_key) or {}
+        name = str(r.get("model") or meta.get("display_name") or e_key)
+        emo_candidates.append((e_key, name, attr))
+        seen_emo_attrs.add(attr)
+
+    emo_entries: list[dict[str, Any]] = []
+    for e_key, display_name, attr in emo_candidates:
+        y_true_e: list[str] = []
+        y_pred_e: list[str] = []
+        for idx in audited_indices:
+            g = audit_map[idx]
+            yt = _normalize_eval_emotion(
+                getattr(g, "gemma_emotion", "") or getattr(g, "gemma_emotion_vi", "")
+            )
+            yp = _normalize_eval_emotion(getattr(analyzed[idx], attr, ""))
+            if not yt or not yp:
+                continue
+            y_true_e.append(yt)
+            y_pred_e.append(yp)
+        if not y_true_e:
+            continue
+        ev_e = _compute_classification_eval(
+            y_true_e,
+            y_pred_e,
+            EMOTION_LABELS,
+            display_map=EMOTION_VI_MAP,
+            short_map=_EMOTION_SHORT_MAP,
+        )
+        r = emo_row_by_key.get(e_key) or {}
+        is_primary = e_key in {"dl_emotion", "emo_system_main"}
+        tier_lbl = (
+            _tier_display_label(r)
+            if r
+            else ("Hệ thống chính" if is_primary else "Classical ML (Emotion)")
+        )
+        emo_entries.append(
+            {
+                "model_key": e_key,
+                "name": display_name,
+                "tier_label": tier_lbl,
+                "is_primary": is_primary,
+                **ev_e,
+            }
+        )
+
+    return {
+        "available": bool(pol_entries or emo_entries),
+        "audited_count": len(audited_indices),
+        "ai_label": ai_label,
+        "polarity": pol_entries,
+        "emotion": emo_entries,
+    }
+
+
 def _render_benchmark_details_html(
     benchmark: dict[str, Any],
     dom_lang: str,
     full_models: bool,
     pol_feats_pos: Sequence[dict[str, Any]],
     pol_feats_neg: Sequence[dict[str, Any]],
+    full_offline_bench: dict[str, Any] | None = None,
 ) -> str:
-    """Dựng khối HTML benchmark offline (Accuracy, Macro-F1, Weighted-F1) cho tập test chuẩn.
-
-    Args:
-        benchmark: Dữ liệu benchmark Classical ML theo từng ngôn ngữ (`vi`/`en`).
-        dom_lang: Mã ngôn ngữ chiếm đa số trong video đang xem báo cáo.
-        full_models: True nếu chạy đầy đủ 10+1 mô hình, False nếu chạy chế độ tinh gọn.
-        pol_feats_pos: Danh sách đặc trưng POS (giữ tham số để tương thích chữ ký hàm).
-        pol_feats_neg: Danh sách đặc trưng NEG (giữ tham số để tương thích chữ ký hàm).
-
-    Returns:
-        Chuỗi HTML chứa cảnh báo phạm vi và hai bảng kết quả Polarity / Emotion.
-    """
-    # Tách riêng khối kết quả sắc thái và cảm xúc theo ngôn ngữ đa số.
+    """Dựng khối HTML benchmark offline (Accuracy, Macro Precision, Macro Recall, Macro-F1, Weighted-F1) cho tập test chuẩn."""
     lang_block = benchmark.get(dom_lang) or {}
     pol_bench = lang_block.get("polarity_models") or {}
     emo_bench = lang_block.get("emotion_models") or {}
 
-    def _bench_rows(bench_map: dict[str, Any], meta_map: dict[str, Any]) -> str:
-        """Dựng các dòng `<tr>` cho bảng điểm Accuracy, Macro-F1 và Weighted-F1.
+    full_lang = (full_offline_bench or {}).get(dom_lang) or {}
+    full_pol_map = {str(x.get("model_key", "")): x for x in (full_lang.get("polarity") or [])}
+    full_emo_map = {str(x.get("model_key", "")): x for x in (full_lang.get("emotion") or [])}
 
-        Args:
-            bench_map: Từ điển `model_key -> {accuracy, macro_f1, weighted_f1}`.
-            meta_map: Bảng siêu dữ liệu chứa `display_name` của từng mô hình.
-
-        Returns:
-            Chuỗi các thẻ `<tr>...</tr>` đã thoát ký tự HTML.
-        """
+    def _bench_rows(
+        bench_map: dict[str, Any],
+        meta_map: dict[str, Any],
+        full_map: dict[str, dict[str, Any]],
+    ) -> str:
         if not bench_map:
-            return "<tr><td colspan='5' class='muted'>Chưa có dữ liệu benchmark offline.</td></tr>"
+            return "<tr><td colspan='6' class='muted'>Chưa có dữ liệu benchmark offline.</td></tr>"
         rows: list[str] = []
-        # Quy đổi chỉ số [0, 1] sang % và tô nổi bật dòng Meta-Ensemble.
         for m_key, metrics in bench_map.items():
             meta = meta_map.get(m_key, {})
             name = str(meta.get("display_name") or m_key)
             acc = float(metrics.get("accuracy", 0.0) or 0.0) * 100.0
             mf1 = float(metrics.get("macro_f1", 0.0) or 0.0) * 100.0
             wf1 = float(metrics.get("weighted_f1", 0.0) or 0.0) * 100.0
+            full_item = full_map.get(m_key) or {}
+            mp = full_item.get("macro_precision")
+            mr = full_item.get("macro_recall")
+            mp_txt = f"{float(mp) * 100.0:.2f}%" if mp is not None else "—"
+            mr_txt = f"{float(mr) * 100.0:.2f}%" if mr is not None else "—"
             is_ens = m_key in {"ml_ensemble", "emo_ensemble"}
             row_cls = "row-ensemble" if is_ens else ""
             rows.append(
                 f"<tr class='{row_cls}'>"
                 f"<td><strong>{_esc(name)}</strong></td>"
                 f"<td>{acc:.2f}%</td>"
+                f"<td>{mp_txt}</td>"
+                f"<td>{mr_txt}</td>"
                 f"<td><strong>{mf1:.2f}%</strong></td>"
                 f"<td>{wf1:.2f}%</td>"
                 f"</tr>"
             )
         return "".join(rows)
 
-    # Đọc kích thước tập Train/Test và ghi chú phạm vi mô hình để hiển thị rõ trên cảnh báo.
-    pol_train = lang_block.get("polarity_train_size", "—")
-    pol_test = lang_block.get("polarity_test_size", "—")
-    emo_train = lang_block.get("emotion_train_size", "—")
-    emo_test = lang_block.get("emotion_test_size", "—")
+    pol_train = lang_block.get("polarity_train_size", full_lang.get("polarity_train_size", "—"))
+    pol_test = lang_block.get("polarity_test_size", full_lang.get("polarity_test_size", "—"))
+    emo_train = lang_block.get("emotion_train_size", full_lang.get("emotion_train_size", "—"))
+    emo_test = lang_block.get("emotion_test_size", full_lang.get("emotion_test_size", "—"))
     scope_note = "Đang chạy đầy đủ 10+1 mô hình" if full_models else "Chế độ tinh gọn (5 đại diện + Ensemble)"
-
-    # Import cục bộ để lấy bảng tên hiển thị cho các mô hình cảm xúc.
-    from src.models.classical_ml import EMOTION_MODEL_META
 
     return f"""
     <div class="warn-banner">
-      <strong>⚠️ Lưu ý phạm vi:</strong> Số liệu đo trên tập test chuẩn (không phải video này).
-      Bảng dưới đây phản ánh độ chính xác của các mô hình Classical ML trên bộ dữ liệu kiểm thử chuẩn ({_esc(dom_lang.upper())}) • {_esc(scope_note)}.
+      <strong>Lưu ý phạm vi:</strong> Số liệu đo trên tập kiểm thử có nhãn chuẩn ({_esc(dom_lang.upper())}), không phải bình luận của video hiện tại • {_esc(scope_note)}.
     </div>
     <div class="grid-2" style="margin-top:12px">
       <div>
         <h4 style="margin:0 0 8px">Sắc thái (Polarity) — Train {pol_train} / Test {pol_test}</h4>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
-            <tbody>{_bench_rows(pol_bench, POLARITY_MODEL_META)}</tbody>
+            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro P</th><th>Macro R</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
+            <tbody>{_bench_rows(pol_bench, POLARITY_MODEL_META, full_pol_map)}</tbody>
           </table>
         </div>
       </div>
@@ -1065,8 +1554,8 @@ def _render_benchmark_details_html(
         <h4 style="margin:0 0 8px">Cảm xúc (Emotion) — Train {emo_train} / Test {emo_test}</h4>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
-            <tbody>{_bench_rows(emo_bench, EMOTION_MODEL_META)}</tbody>
+            <thead><tr><th>Mô hình</th><th>Accuracy</th><th>Macro P</th><th>Macro R</th><th>Macro-F1</th><th>Weighted-F1</th></tr></thead>
+            <tbody>{_bench_rows(emo_bench, EMOTION_MODEL_META, full_emo_map)}</tbody>
           </table>
         </div>
       </div>
@@ -1240,6 +1729,59 @@ details.collapse-box[open] > summary::after { content: "▴ Thu gọn"; }
 .formula-box { margin-top: 12px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 12px 14px; }
 .formula-row { margin-top: 6px; font-size: 13px; }
 .formula-row code { background: #e2e8f0; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+/* Khối Classification Report & Confusion Matrix (Mục 4) */
+.eval-card { scroll-margin-top: 88px; }
+.eval-card button:focus-visible, .eval-card select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.eval-source-tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 12px; }
+.eval-tab { border: 1px solid #cbd5e1; background: #fff; color: #334155; padding: 7px 13px; border-radius: 8px;
+  font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: background .12s, border-color .12s; }
+.eval-tab:hover { background: #f1f5f9; }
+.eval-tab[aria-selected="true"] { background: #0f172a; color: #fff; border-color: #0f172a; }
+.eval-tab .tab-count { background: #e2e8f0; color: #334155; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-variant-numeric: tabular-nums; }
+.eval-tab[aria-selected="true"] .tab-count { background: #334155; color: #f8fafc; }
+.eval-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.eval-toolbar-left, .eval-toolbar-right { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.eval-seg { display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #fff; }
+.eval-seg button { border: 0; background: transparent; color: #334155; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.eval-seg button + button { border-left: 1px solid #cbd5e1; }
+.eval-seg button[aria-selected="true"], .eval-seg button[aria-pressed="true"] { background: var(--blue); color: #fff; }
+.eval-select { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; color: #0f172a; min-width: 240px; max-width: 100%; }
+.eval-scope-banner { background: #f8fafc; border: 1px solid var(--border); border-left: 3px solid var(--blue);
+  border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: #334155; margin-bottom: 12px; }
+.eval-scope-banner.is-offline { background: #fffbeb; border-color: #fde68a; border-left-color: #d97706; color: #78350f; }
+.eval-kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; margin-bottom: 14px; }
+.eval-kpi { background: #f8fafc; border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; }
+.eval-kpi .ek-lbl { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.eval-kpi .ek-val { font-size: 17px; font-weight: 700; color: #0f172a; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.eval-split { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.12fr); gap: 18px; align-items: start; }
+@media (max-width: 980px) { .eval-split { grid-template-columns: 1fr; } }
+.eval-pane-title { margin: 0 0 8px; font-size: 14px; font-weight: 700; color: #1e293b; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.eval-table th, .eval-table td { font-variant-numeric: tabular-nums; }
+.eval-table td.num, .eval-table th.num { text-align: right; }
+.eval-table tfoot td { background: #f8fafc; font-weight: 700; border-top: 2px solid #cbd5e1; border-bottom: 0; }
+.f1-mini { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; width: 100%; }
+.f1-mini-track { width: 48px; height: 6px; background: #e2e8f0; border-radius: 999px; overflow: hidden; flex-shrink: 0; display: inline-block; }
+.f1-mini-fill { height: 100%; border-radius: 999px; background: var(--blue); display: block; }
+.cm-axis-top { font-size: 11.5px; font-weight: 700; color: #475569; text-align: center; margin-bottom: 4px; letter-spacing: .02em; }
+.cm-table { width: 100%; border-collapse: separate; border-spacing: 3px; font-size: 12.5px; }
+.cm-table th { background: #f1f5f9; color: #1e293b; font-weight: 700; padding: 6px 8px; border: 0; border-radius: 6px; text-align: center; white-space: nowrap; }
+.cm-table th.cm-corner { background: #e2e8f0; font-size: 11px; color: #334155; text-align: left; }
+.cm-table tbody th { text-align: left; }
+.cm-cell { text-align: center; border-radius: 6px; padding: 9px 6px; min-width: 68px; font-variant-numeric: tabular-nums; line-height: 1.2; border: 1px solid rgba(15, 23, 42, 0.06); }
+.cm-cell .cm-main { display: block; font-size: 13.5px; font-weight: 700; }
+.cm-cell .cm-sub { display: block; font-size: 10.5px; opacity: 0.88; margin-top: 2px; }
+.cm-diag { box-shadow: inset 0 0 0 2px rgba(22, 163, 74, 0.58); }
+.cm-zero { background: #f8fafc; color: #64748b; border-color: #e2e8f0; }
+.cm-table.cm-compact th { padding: 5px 4px; font-size: 11px; }
+.cm-table.cm-compact .cm-cell { min-width: 56px; padding: 6px 3px; }
+.cm-table.cm-compact .cm-cell .cm-main { font-size: 12px; }
+.cm-table.cm-compact .cm-cell .cm-sub { font-size: 10px; }
+.cm-legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 11.5px; color: #475569; margin-top: 8px; }
+.cm-swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; vertical-align: middle; margin-right: 4px; border: 1px solid rgba(15,23,42,0.12); }
+.cm-insight { margin-top: 8px; padding: 8px 11px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; font-size: 12.5px; color: #334155; }
+.eval-empty { padding: 18px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; font-size: 13.5px; color: #334155; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+.btn-secondary { padding: 6px 12px; border: 1px solid #2563eb; background: #fff; color: #1d4ed8; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.btn-secondary:hover { background: #eff6ff; }
 """
 
 
@@ -1564,6 +2106,348 @@ _HTML_SCRIPT = r"""
   });
 
   render();
+})();
+
+(function () {
+  const dataEl = document.getElementById('eval-metrics-data');
+  const root = document.getElementById('eval-metrics');
+  if (!dataEl || !root) return;
+
+  const payload = JSON.parse(dataEl.textContent || '{}');
+  const online = payload.online || { available: false, audited_count: 0, polarity: [], emotion: [] };
+  const offline = payload.offline || {};
+  const offlineLangs = Object.keys(offline);
+
+  let currentSource = online.available
+    ? 'online'
+    : (payload.default_offline_lang && offline[payload.default_offline_lang]
+        ? 'offline_' + payload.default_offline_lang
+        : (offlineLangs.length ? 'offline_' + offlineLangs[0] : 'online'));
+  let currentTask = 'polarity';
+  let currentCmMode = 'count'; // 'count' | 'pct'
+  let currentModelKey = '';
+
+  const tabsEl = document.getElementById('evalSourceTabs');
+  const taskEl = document.getElementById('evalTaskToggle');
+  const cmModeEl = document.getElementById('evalCmMode');
+  const modelSelect = document.getElementById('evalModelSelect');
+  const scopeBanner = document.getElementById('evalScopeBanner');
+  const contentEl = document.getElementById('evalContent');
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function fmtPct(val, digits) {
+    const d = digits == null ? 1 : digits;
+    return (Number(val || 0) * 100).toFixed(d) + '%';
+  }
+
+  function fmtNum(val, digits) {
+    const d = digits == null ? 4 : digits;
+    return Number(val || 0).toFixed(d);
+  }
+
+  function getActiveSourceObj() {
+    if (currentSource === 'online') {
+      return {
+        kind: 'online',
+        available: !!online.available,
+        models: online[currentTask] || [],
+        meta: online,
+      };
+    }
+    const lang = currentSource.replace('offline_', '');
+    const blk = offline[lang];
+    return {
+      kind: 'offline',
+      lang: lang,
+      available: !!(blk && (blk.polarity.length || blk.emotion.length)),
+      models: blk ? (blk[currentTask] || []) : [],
+      meta: blk || {},
+    };
+  }
+
+  function renderTabs() {
+    const parts = [];
+    const onCount = online.available ? `${online.audited_count} mẫu` : 'Chưa bật GĐ 4';
+    parts.push(
+      `<button type="button" class="eval-tab" role="tab" data-source="online" aria-selected="${currentSource === 'online'}">` +
+      `Video hiện tại (AI Đối chiếu) <span class="tab-count">${esc(onCount)}</span></button>`
+    );
+    for (const lang of offlineLangs) {
+      const blk = offline[lang];
+      const srcKey = 'offline_' + lang;
+      const nTest = currentTask === 'polarity' ? blk.polarity_test_size : blk.emotion_test_size;
+      const badge = nTest ? `Test ${nTest}` : lang.toUpperCase();
+      parts.push(
+        `<button type="button" class="eval-tab" role="tab" data-source="${esc(srcKey)}" aria-selected="${currentSource === srcKey}">` +
+        `Tập test chuẩn (${esc(lang.toUpperCase())}) <span class="tab-count">${esc(badge)}</span></button>`
+      );
+    }
+    tabsEl.innerHTML = parts.join('');
+  }
+
+  function syncToggleButtons() {
+    taskEl.querySelectorAll('button[data-task]').forEach(btn => {
+      const active = btn.dataset.task === currentTask;
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    cmModeEl.querySelectorAll('button[data-cm-mode]').forEach(btn => {
+      const active = btn.dataset.cmMode === currentCmMode;
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function syncModelOptions(src) {
+    const models = src.models || [];
+    if (!models.length) {
+      modelSelect.innerHTML = '<option value="">Không có mô hình</option>';
+      modelSelect.disabled = true;
+      currentModelKey = '';
+      return null;
+    }
+    modelSelect.disabled = false;
+    let selected = models.find(m => m.model_key === currentModelKey);
+    if (!selected) {
+      selected = models.find(m => m.is_primary) || models[0];
+      currentModelKey = selected.model_key;
+    }
+    modelSelect.innerHTML = models.map(m => {
+      const nameStr = String(m.name || '');
+      const tierStr = String(m.tier_label || '');
+      const labelTxt = (tierStr && !nameStr.toLowerCase().includes(tierStr.toLowerCase()))
+        ? `${nameStr} — ${tierStr}`
+        : nameStr;
+      return `<option value="${esc(m.model_key)}"${m.model_key === currentModelKey ? ' selected' : ''}>${esc(labelTxt)}</option>`;
+    }).join('');
+    return selected;
+  }
+
+  function cmCellStyle(isDiag, val, rowSum, maxOff) {
+    if (val === 0) {
+      return { cls: isDiag ? 'cm-cell cm-zero cm-diag' : 'cm-cell cm-zero', style: '' };
+    }
+    if (isDiag) {
+      const ratio = rowSum > 0 ? Math.min(1, val / rowSum) : 0;
+      const alpha = 0.14 + ratio * 0.72;
+      const textCol = alpha > 0.56 ? '#ffffff' : '#0f172a';
+      return {
+        cls: 'cm-cell cm-diag',
+        style: `background:rgba(21,128,61,${alpha.toFixed(2)});color:${textCol}`,
+      };
+    }
+    const offRatio = maxOff > 0 ? Math.min(1, val / maxOff) : 0;
+    const alpha = 0.08 + offRatio * 0.68;
+    const textCol = alpha > 0.52 ? '#ffffff' : '#0f172a';
+    return {
+      cls: 'cm-cell',
+      style: `background:rgba(185,28,28,${alpha.toFixed(2)});color:${textCol}`,
+    };
+  }
+
+  function renderMetricsView() {
+    renderTabs();
+    syncToggleButtons();
+    const src = getActiveSourceObj();
+
+    if (src.kind === 'online' && !src.available) {
+      syncModelOptions({ models: [] });
+      scopeBanner.className = 'eval-scope-banner';
+      scopeBanner.innerHTML = 'Nguồn: <strong>Video hiện tại (Đối chiếu AI GĐ 4)</strong> — Chưa có nhãn tham chiếu trên video này.';
+      const fallbackBtn = offlineLangs.length
+        ? `<button type="button" class="btn-secondary" id="jumpOfflineBtn">Xem tập test chuẩn (${esc(offlineLangs[0].toUpperCase())})</button>`
+        : '';
+      contentEl.innerHTML =
+        `<div class="eval-empty">` +
+        `<div>Lượt chạy này tắt bước đối chiếu AI độc lập (GĐ 4), nên chưa có nhãn tham chiếu để tính Precision / Recall / F1 và Confusion Matrix cho bình luận của video hiện tại. Chạy lại với cờ <code>--ai-audit</code> để bật bảng này.</div>` +
+        `${fallbackBtn}</div>`;
+      const jumpBtn = document.getElementById('jumpOfflineBtn');
+      if (jumpBtn) {
+        jumpBtn.addEventListener('click', function () {
+          currentSource = 'offline_' + offlineLangs[0];
+          currentModelKey = '';
+          renderMetricsView();
+        });
+      }
+      return;
+    }
+
+    const model = syncModelOptions(src);
+    if (!model) {
+      contentEl.innerHTML = '<p class="muted">Không có dữ liệu đánh giá cho tổ hợp đang chọn.</p>';
+      return;
+    }
+
+    if (src.kind === 'online') {
+      scopeBanner.className = 'eval-scope-banner';
+      scopeBanner.innerHTML =
+        `<strong>Phạm vi:</strong> Đánh giá trên <strong>${model.support}</strong> bình luận đã thẩm định của video hiện tại, ` +
+        `dùng nhãn của <strong>${esc(src.meta.ai_label || 'AI Đối chiếu')}</strong> làm mốc tham chiếu (giữ nguyên kết quả GĐ 3).`;
+    } else {
+      scopeBanner.className = 'eval-scope-banner is-offline';
+      const trainTxt = model.train_size != null ? model.train_size.toLocaleString('en-US') : '—';
+      const testTxt = model.test_size != null ? model.test_size.toLocaleString('en-US') : model.support.toLocaleString('en-US');
+      scopeBanner.innerHTML =
+        `<strong>Phạm vi:</strong> Tập kiểm thử có nhãn chuẩn <strong>${esc(src.meta.label || src.lang.toUpperCase())}</strong> ` +
+        `(Train ${esc(trainTxt)} / Test ${esc(testTxt)}) — <strong>không phải</strong> bình luận của video hiện tại.`;
+    }
+
+    const kpiHtml = `
+      <div class="eval-kpi-strip">
+        <div class="eval-kpi"><div class="ek-lbl">Accuracy</div><div class="ek-val">${fmtPct(model.accuracy, 2)}</div></div>
+        <div class="eval-kpi"><div class="ek-lbl">Macro Precision</div><div class="ek-val">${fmtPct(model.macro_precision, 2)}</div></div>
+        <div class="eval-kpi"><div class="ek-lbl">Macro Recall</div><div class="ek-val">${fmtPct(model.macro_recall, 2)}</div></div>
+        <div class="eval-kpi"><div class="ek-lbl">Macro F1</div><div class="ek-val">${fmtPct(model.macro_f1, 2)}</div></div>
+        <div class="eval-kpi"><div class="ek-lbl">Weighted F1</div><div class="ek-val">${fmtPct(model.weighted_f1, 2)}</div></div>
+        <div class="eval-kpi"><div class="ek-lbl">Cohen's Kappa</div><div class="ek-val">${fmtNum(model.cohen_kappa, 4)}</div></div>
+      </div>
+    `;
+
+    const perRowsHtml = (model.per_class || []).map(pc => {
+      const f1Pct = Math.max(0, Math.min(100, Number(pc.f1 || 0) * 100));
+      return `
+        <tr>
+          <td><strong>${esc(pc.display)}</strong></td>
+          <td class="num">${fmtPct(pc.precision, 1)}</td>
+          <td class="num">${fmtPct(pc.recall, 1)}</td>
+          <td class="num"><span class="f1-mini"><span class="f1-mini-track"><span class="f1-mini-fill" style="width:${f1Pct.toFixed(1)}%"></span></span><strong>${fmtPct(pc.f1, 1)}</strong></span></td>
+          <td class="num">${Number(pc.support || 0).toLocaleString('en-US')}</td>
+        </tr>
+      `;
+    }).join('');
+
+    const reportTableHtml = `
+      <div>
+        <div class="eval-pane-title">
+          <span>Classification Report theo từng lớp</span>
+          <span class="muted">Tổng support: ${Number(model.support || 0).toLocaleString('en-US')}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="eval-table">
+            <thead>
+              <tr>
+                <th>Lớp</th>
+                <th class="num" title="Tỷ lệ dự đoán đúng trong các mẫu mô hình gán vào lớp này">Precision</th>
+                <th class="num" title="Tỷ lệ mô hình bắt đúng trong tổng mẫu thực tế của lớp này">Recall</th>
+                <th class="num" title="Trung bình điều hòa giữa Precision và Recall">F1-score</th>
+                <th class="num" title="Số mẫu thực tế thuộc lớp này">Support</th>
+              </tr>
+            </thead>
+            <tbody>${perRowsHtml}</tbody>
+            <tfoot>
+              <tr>
+                <td>Macro Avg</td>
+                <td class="num">${fmtPct(model.macro_precision, 1)}</td>
+                <td class="num">${fmtPct(model.macro_recall, 1)}</td>
+                <td class="num">${fmtPct(model.macro_f1, 1)}</td>
+                <td class="num">${Number(model.support || 0).toLocaleString('en-US')}</td>
+              </tr>
+              <tr>
+                <td>Weighted Avg</td>
+                <td class="num">${fmtPct(model.weighted_precision, 1)}</td>
+                <td class="num">${fmtPct(model.weighted_recall, 1)}</td>
+                <td class="num">${fmtPct(model.weighted_f1, 1)}</td>
+                <td class="num">${Number(model.support || 0).toLocaleString('en-US')}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    `;
+
+    const mat = model.matrix || [];
+    const shorts = model.short_labels || model.labels || [];
+    const dispLabels = model.display_labels || model.labels || [];
+    const k = mat.length;
+    const isCompact = k > 4;
+    let maxOff = 0;
+    for (let i = 0; i < k; i++) {
+      for (let j = 0; j < k; j++) {
+        if (i !== j && mat[i][j] > maxOff) maxOff = mat[i][j];
+      }
+    }
+    const headerCells = shorts.map((lbl, j) =>
+      `<th title="Dự đoán: ${esc(dispLabels[j] || lbl)}">${esc(lbl)}</th>`
+    ).join('');
+    const bodyRows = mat.map((row, i) => {
+      const rowSum = row.reduce((acc, v) => acc + Number(v || 0), 0);
+      const cells = row.map((rawVal, j) => {
+        const val = Number(rawVal || 0);
+        const pct = rowSum > 0 ? (val * 100 / rowSum) : 0;
+        const st = cmCellStyle(i === j, val, rowSum, maxOff);
+        const mainTxt = currentCmMode === 'pct' ? `${pct.toFixed(1)}%` : val.toLocaleString('en-US');
+        const subTxt = currentCmMode === 'pct' ? `n=${val}` : `${pct.toFixed(1)}%`;
+        const tip = `Thực tế: ${dispLabels[i] || shorts[i]} · Dự đoán: ${dispLabels[j] || shorts[j]} · ${val} mẫu (${pct.toFixed(1)}% hàng)`;
+        return `<td class="${st.cls}" style="${st.style}" title="${esc(tip)}"><span class="cm-main">${esc(mainTxt)}</span><span class="cm-sub">${esc(subTxt)}</span></td>`;
+      }).join('');
+      return `<tr><th title="Thực tế: ${esc(dispLabels[i] || shorts[i])}">${esc(shorts[i])}</th>${cells}</tr>`;
+    }).join('');
+
+    const diagPct = model.support > 0 ? (model.diagonal_correct * 100 / model.support).toFixed(1) : '0.0';
+    const topConf = model.top_confusion;
+    const confInsight = topConf
+      ? `Nhầm lẫn nhiều nhất: <strong>${esc(topConf.actual_short)} → ${esc(topConf.predicted_short)}</strong> (${topConf.count.toLocaleString('en-US')} mẫu, ${topConf.row_pct}% hàng ${esc(topConf.actual_short)}).`
+      : 'Không có mẫu dự đoán nhầm ngoài đường chéo.';
+
+    const cmHtml = `
+      <div>
+        <div class="eval-pane-title">
+          <span>Confusion Matrix (${k}×${k})</span>
+          <span class="muted">${currentCmMode === 'pct' ? 'Tỷ lệ % theo hàng thực tế (Recall)' : 'Số lượng mẫu &amp; % theo hàng'}</span>
+        </div>
+        <div class="cm-axis-top">Dự đoán (Predicted) →</div>
+        <div class="table-wrap">
+          <table class="cm-table${isCompact ? ' cm-compact' : ''}" role="table" aria-label="Ma trận nhầm lẫn">
+            <thead><tr><th class="cm-corner">Thực tế ↓ \\ Dự đoán →</th>${headerCells}</tr></thead>
+            <tbody>${bodyRows}</tbody>
+          </table>
+        </div>
+        <div class="cm-legend">
+          <span><span class="cm-swatch" style="background:rgba(22,163,74,0.55);border-color:rgba(22,163,74,0.9)"></span>Đường chéo (dự đoán đúng)</span>
+          <span><span class="cm-swatch" style="background:rgba(220,38,38,0.40)"></span>Ngoài đường chéo (nhầm lẫn)</span>
+          <span><span class="cm-swatch" style="background:#f8fafc"></span>0 mẫu</span>
+        </div>
+        <div class="cm-insight">
+          Đúng trên đường chéo: <strong>${Number(model.diagonal_correct || 0).toLocaleString('en-US')} / ${Number(model.support || 0).toLocaleString('en-US')}</strong> (${diagPct}%) · ${confInsight}
+        </div>
+      </div>
+    `;
+
+    contentEl.innerHTML = `${kpiHtml}<div class="eval-split">${reportTableHtml}${cmHtml}</div>`;
+  }
+
+  tabsEl.addEventListener('click', function (e) {
+    const btn = e.target.closest('button[data-source]');
+    if (!btn) return;
+    currentSource = btn.dataset.source;
+    currentModelKey = '';
+    renderMetricsView();
+  });
+
+  taskEl.addEventListener('click', function (e) {
+    const btn = e.target.closest('button[data-task]');
+    if (!btn) return;
+    currentTask = btn.dataset.task;
+    currentModelKey = '';
+    renderMetricsView();
+  });
+
+  cmModeEl.addEventListener('click', function (e) {
+    const btn = e.target.closest('button[data-cm-mode]');
+    if (!btn) return;
+    currentCmMode = btn.dataset.cmMode;
+    renderMetricsView();
+  });
+
+  modelSelect.addEventListener('change', function (e) {
+    currentModelKey = e.target.value;
+    renderMetricsView();
+  });
+
+  renderMetricsView();
 })();
 """
 
@@ -2126,9 +3010,34 @@ def generate_html_report(
         for k, v in formula_map.items()
     )
 
-    # Khối thu gọn 3: Bảng điểm benchmark offline của Classical ML trên tập test chuẩn.
+    # Khối thu gọn 3: Nạp benchmark đầy đủ (VI & EN) và tính bộ chỉ số Online (so với AI GĐ 4).
+    full_offline_bench = _load_full_offline_benchmark(benchmark)
+    emo_rows_all = list(comp.get("emotion_models") or [])
+    online_eval_payload = _build_online_evaluation_payload(
+        analyzed=analyzed,
+        audits=audits,
+        pol_rows=pol_rows,
+        emo_rows=emo_rows_all,
+        ai_label=ai_label,
+    )
+    default_offline_lang = dom_lang if dom_lang in full_offline_bench else (
+        next(iter(full_offline_bench.keys()), "vi")
+    )
+    eval_metrics_json = _safe_json_for_script(
+        {
+            "online": online_eval_payload,
+            "offline": full_offline_bench,
+            "default_offline_lang": default_offline_lang,
+        }
+    )
+
     benchmark_details_html = _render_benchmark_details_html(
-        benchmark, dom_lang, bool(summary.get("full_models")), pos_feats, neg_feats
+        benchmark,
+        dom_lang,
+        bool(summary.get("full_models")),
+        pos_feats,
+        neg_feats,
+        full_offline_bench=full_offline_bench,
     )
 
     # Đóng gói payload JSON cho bảng Comment X-Ray và cấu hình JS đã thoát an toàn.
@@ -2369,6 +3278,31 @@ def generate_html_report(
         </div>
       </div>
 
+      <div id="eval-metrics" class="card eval-card" style="margin-top:16px">
+        <div class="card-title">
+          <span>Chỉ số Phân loại (Precision / Recall / F1-score) &amp; Confusion Matrix</span>
+          <span class="muted">Đánh giá chi tiết từng lớp</span>
+        </div>
+        <div id="evalSourceTabs" class="eval-source-tabs" role="tablist" aria-label="Nguồn dữ liệu đánh giá"></div>
+        <div class="eval-toolbar">
+          <div class="eval-toolbar-left">
+            <div id="evalTaskToggle" class="eval-seg" role="tablist" aria-label="Chọn bài toán đánh giá">
+              <button type="button" role="tab" data-task="polarity" aria-selected="true">Sắc thái (3 lớp)</button>
+              <button type="button" role="tab" data-task="emotion" aria-selected="false">Cảm xúc (7 lớp)</button>
+            </div>
+            <select id="evalModelSelect" class="eval-select" aria-label="Chọn mô hình xem chỉ số"></select>
+          </div>
+          <div class="eval-toolbar-right">
+            <div id="evalCmMode" class="eval-seg" role="group" aria-label="Chế độ hiển thị ô ma trận nhầm lẫn">
+              <button type="button" data-cm-mode="count" aria-pressed="true">Số lượng</button>
+              <button type="button" data-cm-mode="pct" aria-pressed="false">% theo hàng (Recall)</button>
+            </div>
+          </div>
+        </div>
+        <div id="evalScopeBanner" class="eval-scope-banner"></div>
+        <div id="evalContent"></div>
+      </div>
+
       <details class="collapse-box">
         <summary>Chi tiết từng mô hình ML con &amp; Đặc trưng từ ngữ (Offline)</summary>
         <div class="collapse-body">
@@ -2414,6 +3348,7 @@ def generate_html_report(
 
   <script id="xray-config" type="application/json">{xray_config_json}</script>
   <script id="xray-data" type="application/json">{xray_json}</script>
+  <script id="eval-metrics-data" type="application/json">{eval_metrics_json}</script>
   <script>{_HTML_SCRIPT}</script>
 </body>
 </html>
